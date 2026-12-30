@@ -182,6 +182,14 @@ function recoverSources({ view, keep, inbox, temp, since, now, report, gapOpened
   return sources.flatMap(path => ['--source', path]);
 }
 
+export function normalizeBackfillWindowDays(rawDays) {
+  const n = Math.ceil(Number(rawDays));
+  if (!Number.isFinite(n) || n <= 3) return 3;
+  if (n <= 7) return 7;
+  if (n <= 30) return 30;
+  return Math.min(90, n);
+}
+
 export async function prepareBackfill({
   snapshotPath, dir, inbox, queuePath: explicitQueue, gapOpenedAt, expectedScopeHash, sinceMs = 0, now = Date.now(), days = 3, run = false, activeGap = false,
   maxBytes = 128 * 1024 * 1024, maxArchives = 91 * 24 * 6,

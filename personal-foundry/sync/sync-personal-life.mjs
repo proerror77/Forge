@@ -5351,17 +5351,36 @@ export async function preparePersonalSync({ client, opts, companyCtx, pipelineRo
         },
       };
     }
-    const [contactIdentities, interactions, evidences] = await Promise.all([
-      ingest(pipelineService, 'contactIdentities', pipelineRows.contactIdentities, pipelineOptions),
-      ingest(pipelineService, 'interactions', pipelineRows.interactions, pipelineOptions),
-      ingest(pipelineService, 'evidences', pipelineRows.evidences, pipelineOptions),
-    ]);
+    const targetPipelineKeys = ['contactIdentities', 'interactions', 'evidences'];
+    const results = await Promise.all(
+      targetPipelineKeys.map(k => ingest(pipelineService, k, pipelineRows[k], pipelineOptions)),
+    );
+    if (results.length !== targetPipelineKeys.length || results.length === 0) {
+      throw new Error('个人同步流的写入回执数量不完整');
+    }
+    const [contactIdentities, interactions, evidences] = results;
     pipelineIngestion = { contactIdentities, interactions, evidences };
     for (const [key, receipt] of Object.entries(pipelineIngestion)) {
       if (receipt?.state === 'applied') continue;
       const excluded = new Set(receipt?.excludedIds);
-      if (receipt?.state === 'skipped_empty' && receipt.submitted === 0 &&
-          pipelineRows[key].every(row => excluded.has(row.id))) continue;
+      const allExcludedOrEmpty = pipelineRows[key].every(row => excluded.has(row.id));
+      if (
+        receipt?.state === 'keepalive_refreshed' &&
+        receipt.submitted === 0 &&
+        typeof receipt.buildId === 'string' &&
+        receipt.buildId.length > 0 &&
+        Number.isSafeInteger(receipt.inputRows) &&
+        receipt.inputRows >= 1 &&
+        receipt.quarantined === 0 &&
+        Array.isArray(receipt.quarantinedIds) &&
+        receipt.quarantinedIds.length === 0 &&
+        allExcludedOrEmpty
+      ) {
+        continue;
+      }
+      if (receipt?.state === 'skipped_empty' && receipt.submitted === 0 && allExcludedOrEmpty) {
+        continue;
+      }
       throw new Error(`个人同步流 ${key} 的写入回执未确认`);
     }
     // Excluded and quarantined rows must never participate in later bindings.

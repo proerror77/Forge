@@ -152,17 +152,28 @@ export async function tryWithChannelBusLock(ownerLabel, fn, options = {}) {
   return await withChannelBusLock(ownerLabel, fn, { ...options, nonBlocking: true });
 }
 
-// 老缓存只有样本，无法还原未记录的会话数。
+// 老缓存只有样本，无法还原未记录的会话数；checkedChatCount <= 0 绝不能算作完整覆盖。
 export function summarizeWechatCoverage(meta) {
-  const unknownShardCount = meta.unknownShards?.length ?? 0;
-  const staleChatCount = meta.staleChatCount ?? null;
-  const partial = meta.stale || unknownShardCount || staleChatCount || meta.staleChats?.length || meta.ftsFailureCount;
+  const unknownShardCount = meta?.unknownShards?.length ?? 0;
+  const staleChatCount = meta?.staleChatCount ?? null;
+  const checkedChatCount = meta?.checkedChatCount ?? null;
+  const zeroCheckedChats =
+    meta?.checkedChatCount !== undefined && meta?.checkedChatCount !== null && !(Number(checkedChatCount) > 0);
+  const partial = Boolean(
+    zeroCheckedChats ||
+    meta?.stale ||
+    unknownShardCount ||
+    staleChatCount ||
+    meta?.staleChats?.length ||
+    meta?.ftsFailureCount,
+  );
   return {
     status: partial ? 'partial' : 'complete',
+    ...(zeroCheckedChats ? { reason: 'zero_checked_chats' } : {}),
     unknownShardCount,
-    checkedChatCount: meta.checkedChatCount ?? null,
+    checkedChatCount,
     staleChatCount,
-    ftsFailureCount: meta.ftsFailureCount ?? null,
+    ftsFailureCount: meta?.ftsFailureCount ?? null,
   };
 }
 
@@ -184,12 +195,53 @@ export function writeUnifiedChannelSnapshot(snapshot, options = {}) {
   const cachePath = options.cachePath || DEFAULT_UNIFIED_CACHE_PATH;
   mkdirSync(dirname(cachePath), { recursive: true });
   let prevSeq = 0;
+  let prevDoc = null;
   if (existsSync(cachePath)) {
     try {
       const prev = JSON.parse(readFileSync(cachePath, 'utf8'));
+      if (prev && typeof prev === 'object' && !Array.isArray(prev)) prevDoc = prev;
       if (Number.isSafeInteger(prev?.snapshotSeq) && prev.snapshotSeq >= 0) prevSeq = prev.snapshotSeq;
     } catch {}
   }
+  const incomingStatus = snapshot.channelStatus && typeof snapshot.channelStatus === 'object'
+    ? { ...snapshot.channelStatus }
+    : {};
+  const preserveWechat = Boolean(
+    prevDoc &&
+    incomingStatus.wechat === 'skipped' &&
+    prevDoc.channelStatus?.wechat &&
+    prevDoc.channelStatus.wechat !== 'skipped',
+  );
+  const preserveGmail = Boolean(
+    prevDoc &&
+    incomingStatus.gmail === 'skipped' &&
+    prevDoc.channelStatus?.gmail &&
+    prevDoc.channelStatus.gmail !== 'skipped',
+  );
+  if (preserveWechat) incomingStatus.wechat = prevDoc.channelStatus.wechat;
+  if (preserveGmail) incomingStatus.gmail = prevDoc.channelStatus.gmail;
+
+  const mergedChannelMeta = {
+    ...(preserveWechat && prevDoc.channelMeta?.wechat ? { wechat: prevDoc.channelMeta.wechat } : {}),
+    ...(snapshot.channelMeta && typeof snapshot.channelMeta === 'object' ? snapshot.channelMeta : {}),
+  };
+  const mergedRoutedKeys = {};
+  if (prevDoc?.companyRoutedRawKeys && typeof prevDoc.companyRoutedRawKeys === 'object') {
+    for (const [k, v] of Object.entries(prevDoc.companyRoutedRawKeys)) {
+      if ((preserveWechat && v?.channel === 'wechat') || (preserveGmail && v?.channel === 'gmail')) {
+        mergedRoutedKeys[k] = v;
+      }
+    }
+  }
+  Object.assign(mergedRoutedKeys, snapshot.companyRoutedRawKeys || {});
+
+  const nextWechatList = preserveWechat && Array.isArray(prevDoc.channels?.wechat)
+    ? prevDoc.channels.wechat
+    : (Array.isArray(snapshot.channels?.wechat) ? snapshot.channels.wechat : []);
+  const nextGmailList = preserveGmail && Array.isArray(prevDoc.channels?.gmail)
+    ? prevDoc.channels.gmail
+    : (Array.isArray(snapshot.channels?.gmail) ? snapshot.channels.gmail : []);
+
   const payload = {
     version: 1,
     snapshotSeq: prevSeq + 1,
@@ -197,15 +249,12 @@ export function writeUnifiedChannelSnapshot(snapshot, options = {}) {
     generatedAtMs: Date.now(),
     windowHours: Number(snapshot.windowHours ?? 48),
     source: snapshot.source || 'mdn-company-comm-intake',
-    channelStatus: snapshot.channelStatus || {},
-    ...(snapshot.channelMeta && typeof snapshot.channelMeta === 'object'
-      ? { channelMeta: snapshot.channelMeta }
-      : {}),
-    companyRoutedRawKeys: snapshot.companyRoutedRawKeys || {},
+    channelStatus: incomingStatus,
+    ...(Object.keys(mergedChannelMeta).length > 0 ? { channelMeta: mergedChannelMeta } : {}),
+    companyRoutedRawKeys: mergedRoutedKeys,
     channels: {
-      wechat: Array.isArray(snapshot.channels?.wechat)
-        ? snapshot.channels.wechat.map(withoutWechatPreviews).filter(Boolean) : [],
-      gmail: Array.isArray(snapshot.channels?.gmail) ? snapshot.channels.gmail : [],
+      wechat: nextWechatList.map(withoutWechatPreviews).filter(Boolean),
+      gmail: nextGmailList,
     },
   };
   const tmpPath = `${cachePath}.${process.pid}.tmp`;

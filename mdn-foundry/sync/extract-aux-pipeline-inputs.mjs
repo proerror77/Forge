@@ -448,6 +448,32 @@ export function isPersonalCalendarEvent(summary, desc, externalCalendarEventId, 
   return PERSONAL_CALENDAR_RE.test(combined);
 }
 
+async function resolvePersonalCalendarDenyIds({ personalDenyIds = null, requirePersonalDenyList = true, fetchImpl = fetch } = {}) {
+  if (personalDenyIds instanceof Set) return personalDenyIds;
+  if (requirePersonalDenyList === false) return new Set();
+  // Fail closed when personal calendar isolation table is unreadable or unverified.
+  return await loadPersonalCalendarDenyIds(fetchImpl);
+}
+
+function hasScheduleExternalCalendarId(props) {
+  const p = props ?? {};
+  const extId = typeof p.externalCalendarEventId === 'string' ? p.externalCalendarEventId.trim() : '';
+  const fallbackSourceExtId =
+    p.sourceSystem === 'feishu_calendar' && typeof p.sourceId === 'string' ? p.sourceId.trim() : '';
+  return Boolean(extId || fallbackSourceExtId);
+}
+
+function isIsolatedPersonalScheduleProps(props, personalDenyIds = null) {
+  const p = props ?? {};
+  const extId = typeof p.externalCalendarEventId === 'string' ? p.externalCalendarEventId.trim() : '';
+  const fallbackSourceExtId =
+    p.sourceSystem === 'feishu_calendar' && typeof p.sourceId === 'string' ? p.sourceId.trim() : '';
+  if ((extId && personalDenyIds?.has(extId)) || (fallbackSourceExtId && personalDenyIds?.has(fallbackSourceExtId))) {
+    return true;
+  }
+  return isPersonalCalendarEvent(p.name, p.agendaSummary, extId || fallbackSourceExtId, personalDenyIds);
+}
+
 const SCHEDULE_HEADERS = Object.freeze([
   'id', 'name', 'eventKind', 'status', 'startAt', 'endAt',
   'location', 'agendaSummary', 'sourceChannel',
@@ -1121,6 +1147,7 @@ export async function extractMeetingMinutesOnly(opts = {}) {
     ...(opts.minutesRetryDelayMs !== undefined ? { retryDelayMs: opts.minutesRetryDelayMs } : {}),
   });
 
+  const blockedSchedules = new Set();
   if (fullScan) {
     const followThroughStatuses = new Set(['pending', 'proposed', 'completed', 'skipped']);
     for (const [id, row] of minutesById) {
@@ -1130,15 +1157,19 @@ export async function extractMeetingMinutesOnly(opts = {}) {
         row.meetingFollowThroughStatus = old.meetingFollowThroughStatus;
       }
     }
-    const personalDenyIds = opts.personalDenyIds instanceof Set
-      ? opts.personalDenyIds
-      : (opts.requirePersonalDenyList === false
-          ? new Set()
-          : await loadPersonalCalendarDenyIds(fetchImpl).catch(() => new Set()));
+    const personalDenyIds = await resolvePersonalCalendarDenyIds({
+      personalDenyIds: opts.personalDenyIds,
+      requirePersonalDenyList: opts.requirePersonalDenyList !== false,
+      fetchImpl,
+    });
     for (const scObj of existingSchedules) {
       const p = scObj?.properties ?? {};
       const scId = scObj?.ref?.id ?? p.id ?? '';
-      if (!scId || isPersonalCalendarEvent(p.name, p.agendaSummary, p.externalCalendarEventId, personalDenyIds)) continue;
+      if (!scId) continue;
+      if (isIsolatedPersonalScheduleProps(p, personalDenyIds)) {
+        blockedSchedules.add(scId);
+        continue;
+      }
       const sc = {
         ...p,
         id: scId,
@@ -1159,7 +1190,7 @@ export async function extractMeetingMinutesOnly(opts = {}) {
     }
   }
 
-  const { blockedEvidence } = collectDuplicateScheduleEvidence(minutesById);
+  const { blockedEvidence } = collectDuplicateScheduleEvidence(minutesById, blockedSchedules);
   const minutesRows = [...minutesById.values()]
     .filter(row => !blockedEvidence.has(row.id))
     .sort((a, b) => a.id.localeCompare(b.id));
@@ -1313,12 +1344,16 @@ export async function extractAuxPipelineInputs(opts = {}) {
   const scheduleById = new Map();
   const identityIssues = [];
   const blockedSchedules = new Set();
-  const personalDenyIds = await loadPersonalCalendarDenyIds(fetchImpl);
+  const personalDenyIds = await resolvePersonalCalendarDenyIds({
+    personalDenyIds: opts.personalDenyIds,
+    requirePersonalDenyList: opts.requirePersonalDenyList !== false,
+    fetchImpl,
+  });
   for (const sc of existingSchedules) {
     const p = sc.properties ?? {};
     const id = sc.ref?.id;
     if (!id) continue;
-    if (isPersonalCalendarEvent(p.name, p.agendaSummary, p.externalCalendarEventId, personalDenyIds)) {
+    if (isIsolatedPersonalScheduleProps(p, personalDenyIds)) {
       blockedSchedules.add(id);
       continue;
     }
@@ -1765,9 +1800,7 @@ export async function verifyScheduleSnapshot({
         new Set(rows.map(o => o.ref.id)).size !== rows.length) throw new Error('来源对象身份缺失或重复');
   }
   const oppByOrgId = await buildOppByOrgId(gatewayUrl, token, opps, fetchImpl);
-  const denyIds = personalDenyIds instanceof Set
-    ? personalDenyIds
-    : (requirePersonalDenyList ? await loadPersonalCalendarDenyIds(fetchImpl) : new Set());
+  const denyIds = await resolvePersonalCalendarDenyIds({ personalDenyIds, requirePersonalDenyList, fetchImpl });
 
   const windowStartMs = now.getTime() - 7 * 86400_000;
   const windowEndMs = now.getTime() + 14 * 86400_000;
@@ -1861,7 +1894,7 @@ export async function verifyScheduleSnapshot({
   for (const sc of existingSchedules) {
     const p = sc.properties ?? {};
     const id = sc.ref.id;
-    if (isPersonalCalendarEvent(p.name, p.agendaSummary, p.externalCalendarEventId, denyIds)) {
+    if (isIsolatedPersonalScheduleProps(p, denyIds)) {
       scheduleCounts.identityIssues += 1;
       throw Object.assign(new Error('日程归属或观测冲突'), { scheduleCounts });
     }
@@ -2001,7 +2034,7 @@ export async function verifyScheduleSnapshot({
 
 export async function verifyAuxSnapshot(source, { homeDir, gatewayUrl, token, salesDir = resolveSalesDir(), now = new Date(),
   fetchImpl = fetch, runCommand = defaultExecRunner(), allowEmptyArtifactQuarantine = undefined,
-  adjudications = undefined, personalDenyIds = null, requirePersonalDenyList = true, calendarId = 'primary' }) {
+  adjudications = undefined, personalDenyIds = null, requirePersonalDenyList = undefined, calendarId = 'primary' }) {
   if (source === 'assets') {
     const { assetHeaders, assetRows } = readAssetCatalog(salesDir);
     if (!assetRows.length || assetRows.length !== SALES_ASSET_CATALOG.length) throw new Error('销售资产缺失');
@@ -2015,7 +2048,8 @@ export async function verifyAuxSnapshot(source, { homeDir, gatewayUrl, token, sa
   }
   if (source === 'schedules') {
     return verifyScheduleSnapshot({
-      homeDir, gatewayUrl, token, now, fetchImpl, runCommand, personalDenyIds, requirePersonalDenyList, calendarId,
+      homeDir, gatewayUrl, token, now, fetchImpl, runCommand, personalDenyIds,
+      requirePersonalDenyList: requirePersonalDenyList ?? true, calendarId,
     });
   }
   if (source !== 'minutes') throw new Error('未知采集类型');
@@ -2044,11 +2078,25 @@ export async function verifyAuxSnapshot(source, { homeDir, gatewayUrl, token, sa
   if (minutesCounts.emptyArtifacts > 0 && !effectiveAllowEmpty)
     throw Object.assign(new Error('妙记空产物需隔离确认'), { minutesCounts, emptyArtifactQuarantine });
   const existingMinutes = seedExistingMinutesMap(evidence);
-  // 全量核对日程派生证据。只从当前 ScheduleEvent 重建，历史 Evidence 仅用于拒绝遗漏。
+  const needsMinutesPersonalDenyList =
+    requirePersonalDenyList === true ||
+    (requirePersonalDenyList !== false && events.some(e => hasScheduleExternalCalendarId(e?.properties)));
+  const minutesDenyIds = await resolvePersonalCalendarDenyIds({
+    personalDenyIds,
+    requirePersonalDenyList: needsMinutesPersonalDenyList,
+    fetchImpl,
+  });
+  const blockedMinutesSchedules = new Set();
+  // 全量核对日程派生证据。只从当前非个人 ScheduleEvent 重建，历史 Evidence 仅用于拒绝遗漏或残留个人证据。
   for (const { properties: rawSc, ref } of events) {
+    const scId = rawSc?.id ?? ref?.id ?? '';
+    if (isIsolatedPersonalScheduleProps(rawSc, minutesDenyIds)) {
+      if (scId) blockedMinutesSchedules.add(scId);
+      continue;
+    }
     const sc = {
       ...rawSc,
-      id: rawSc?.id ?? ref?.id ?? '',
+      id: scId,
       matchedOrganizationId: cleanReference(rawSc?.matchedOrganizationId),
       matchedOpportunityId: cleanReference(rawSc?.matchedOpportunityId),
       relationshipReview: rawSc?.relationshipReview ?? '',
@@ -2064,6 +2112,10 @@ export async function verifyAuxSnapshot(source, { homeDir, gatewayUrl, token, sa
     if (!sc.startAt || !sc.sourceVersion || !sc.name || sc.relationshipReview)
       throw new Error('日程来源不完整');
     minutesById.set(evId, completedMeetingRow(sc, evId, new Date(end).toISOString()));
+  }
+  const { blockedEvidence: blockedVerifyEvidence } = collectDuplicateScheduleEvidence(minutesById, blockedMinutesSchedules);
+  for (const blockedId of blockedVerifyEvidence) {
+    minutesById.delete(blockedId);
   }
   const followThroughStatuses = new Set(['pending', 'proposed', 'completed', 'skipped']);
   for (const [id, old] of existingMinutes) {

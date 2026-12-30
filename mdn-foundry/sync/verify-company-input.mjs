@@ -42,7 +42,16 @@ export async function verifyCompanyInput([source, flag, ...extra], options = {})
       }
       if (['organizations', 'persons'].includes(source)) return verifyCrmSnapshot(source, gatewayUrl, token, fetcher);
       if (['crawl', 'funnel'].includes(source)) return verifySeoSnapshot(source, { inputPath, gatewayUrl, token, fetcher });
-      return verifyAuxSnapshot(source, { homeDir, gatewayUrl, token, now: new Date(collectedAt) });
+      return verifyAuxSnapshot(source, {
+        homeDir,
+        gatewayUrl,
+        token,
+        now: new Date(collectedAt),
+        fetchImpl: fetcher,
+        ...(options.runCommand ? { runCommand: options.runCommand } : {}),
+        ...(options.personalDenyIds !== undefined ? { personalDenyIds: options.personalDenyIds } : {}),
+        ...(options.requirePersonalDenyList !== undefined ? { requirePersonalDenyList: options.requirePersonalDenyList } : {}),
+      });
     }, fetcher), { publish: flag === '--publish' });
 }
 

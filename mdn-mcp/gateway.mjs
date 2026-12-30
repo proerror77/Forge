@@ -96,7 +96,11 @@ class ReadQueue {
     const bytes = request?.bodyBytes ?? 0;
     if (deadline <= started || client.waiting.size >= this.perClient || this.queued >= 2 * this.perClient ||
         (!refs && (client.bytes + bytes > QUEUED_BYTES_PER_CLIENT || this.bytes + bytes > 2 * QUEUED_BYTES_PER_CLIENT))) {
-      throw new ReadBusyError();
+      const busyErr = new ReadBusyError();
+      if (deadline <= started && (ctx.linkDeadline !== undefined || request?.deadline !== undefined)) {
+        busyErr.leaderLocalDeadline = true;
+      }
+      throw busyErr;
     }
     ctx.queued = true;
     try {
@@ -1952,8 +1956,10 @@ export function createGatewayServer(options = {}) {
     }
   }
 
-  async function resolveCausalWatermarkToken(up, bearerToken, tokenSha, deadline = undefined) {
+  async function resolveCausalWatermarkToken(up, bearerToken, tokenSha, deadline = undefined, reqCtx = null) {
     if (!up.watermarksUrl) return null;
+    if (reqCtx?.response?.destroyed) return null;
+    if (deadline !== undefined && deadline <= performance.now()) return null;
     const wmKey = `${up.key}:${tokenSha}`;
     let state = watermarkBatchState.get(wmKey);
     if (!state) {
@@ -1966,7 +1972,7 @@ export function createGatewayServer(options = {}) {
     // which waits for `state.active` to settle (preserving 1-in-flight rate limiting) and then dispatches
     // a fresh probe initiated strictly after their arrival (preserving linearizable read-after-write visibility).
     if (state.pending) {
-      return await awaitWithRequestBudget(state.pending.promise, deadline);
+      return await awaitWithRequestBudget(state.pending.promise, deadline, reqCtx);
     }
 
     const batch = { promise: null };
@@ -2000,10 +2006,12 @@ export function createGatewayServer(options = {}) {
             authorization: `Bearer ${bearerToken}`,
           };
           if (priorToken) headers['if-none-match'] = priorToken;
+          const remainingMs = deadline !== undefined ? Math.ceil(deadline - performance.now()) : Infinity;
+          if (remainingMs <= 0) return null;
           const res = await pooledHttpRequest(up.watermarksUrl, {
             method: 'GET',
             headers,
-            timeoutMs: Math.min(config.healthProbeTimeoutMs, 3_000),
+            timeoutMs: Math.max(1, Math.min(config.healthProbeTimeoutMs, 3_000, remainingMs)),
           });
           if (res.status === 404 || res.status === 405 || res.status === 501) {
             watermarkUnsupportedUntil.set(up.key, Date.now() + 30_000);
@@ -2041,7 +2049,7 @@ export function createGatewayServer(options = {}) {
       }
     })();
 
-    return await awaitWithRequestBudget(batch.promise, deadline);
+    return await awaitWithRequestBudget(batch.promise, deadline, reqCtx);
   }
 
   function verifyCallerReadStillAuthorized(up, principal, auditCtx, binding) {
@@ -2101,7 +2109,11 @@ export function createGatewayServer(options = {}) {
     const heavyRead = HEAVY_READS.has(params.name) || (params.name === 'ontology_read_object' && !pointRead);
     const queue = pointRead ? pointQueues.get(up.key) : heavyRead ? readQueues.get(up.key) : null;
     const deadline = auditCtx?.linkDeadline ?? (queue && request?.deadline);
-    if (deadline && deadline <= performance.now()) throw new ReadBusyError();
+    if (deadline && deadline <= performance.now()) {
+      const busyErr = new ReadBusyError();
+      busyErr.leaderLocalDeadline = true;
+      throw busyErr;
+    }
     if (auditCtx) auditCtx.upstreamAliasUsed = binding.upstreamAliasUsed;
     const headers = {
       'content-type': 'application/json',
@@ -2141,7 +2153,11 @@ export function createGatewayServer(options = {}) {
       const now = performance.now();
       const timeoutMs = deadline ? Math.ceil(deadline - now) : config.upstreamTimeoutMs;
       if (auditCtx?.linkDeadline && timeoutMs <= 0) throw new Error('Upstream link traversal timed out');
-      if (deadline && timeoutMs <= 0) throw new ReadBusyError();
+      if (deadline && timeoutMs <= 0) {
+        const busyErr = new ReadBusyError();
+        busyErr.leaderLocalDeadline = true;
+        throw busyErr;
+      }
       dispatched = true;
       dispatchedTightCallerDeadline = Boolean(deadline && timeoutMs < config.upstreamTimeoutMs);
       res = await pooledHttpRequest(up.mcpUrl, {
@@ -2231,12 +2247,17 @@ export function createGatewayServer(options = {}) {
     }
     if (!getWatermarkCached(wmKey)) {
       // Cold watermark state: run the read immediately on the pooled socket (preserving
-      // synchronous ReadQueue admission), then warm `/ontology/watermarks` on the released socket.
+      // synchronous ReadQueue admission), then warm `/ontology/watermarks` within caller's remaining deadline.
       const result = await callUpstreamMcpRaw(up, method, params, principal, binding, requestedProfile, auditCtx);
-      await resolveCausalWatermarkToken(up, binding.token, tokenSha).catch(() => null);
+      if (
+        !auditCtx?.request?.response?.destroyed &&
+        (reqDeadline === undefined || reqDeadline > performance.now())
+      ) {
+        await resolveCausalWatermarkToken(up, binding.token, tokenSha, reqDeadline, auditCtx?.request).catch(() => null);
+      }
       return result;
     }
-    const wmToken = await resolveCausalWatermarkToken(up, binding.token, tokenSha, reqDeadline);
+    const wmToken = await resolveCausalWatermarkToken(up, binding.token, tokenSha, reqDeadline, auditCtx?.request);
 
     // Without a verified live data commit watermark (`/ontology/watermarks`), NEVER share or cache
     // results across requests; every request runs its own queue admission and per-request authz recheck.
@@ -2260,63 +2281,82 @@ export function createGatewayServer(options = {}) {
       }
     }
 
-    const existingFlight = readInFlight.get(cacheKey);
-    if (existingFlight) {
-      verifyCallerReadStillAuthorized(up, principal, auditCtx, binding);
-      try {
-        const coalescedResult = await awaitWithRequestBudget(existingFlight, reqDeadline, auditCtx?.request);
+    const isTrueLeaderLocalAbort = err =>
+      err?.message === 'Client disconnected' ||
+      err?.leaderTightDeadlineAbort === true ||
+      (err instanceof ReadBusyError && err.leaderLocalDeadline === true) ||
+      (err instanceof GatewayAuthzError && err.code !== 'UPSTREAM_FORBIDDEN');
+
+    for (let flightAttempt = 0; flightAttempt < 8; flightAttempt += 1) {
+      const existingFlight = readInFlight.get(cacheKey);
+      if (existingFlight) {
         verifyCallerReadStillAuthorized(up, principal, auditCtx, binding);
-        if (auditCtx) auditCtx.singleFlightCoalesced = true;
-        return structuredClone(coalescedResult);
-      } catch (err) {
-        const isLeaderOrCallerLocalError =
-          err instanceof ReadBusyError ||
-          err instanceof GatewayAuthzError ||
-          err?.message === 'Client disconnected' ||
-          err?.leaderTightDeadlineAbort === true;
-        if (!isLeaderOrCallerLocalError) {
+        try {
+          const coalescedResult = await awaitWithRequestBudget(existingFlight.promise, reqDeadline, auditCtx?.request);
+          verifyCallerReadStillAuthorized(up, principal, auditCtx, binding);
+          if (auditCtx) auditCtx.singleFlightCoalesced = true;
+          return structuredClone(coalescedResult);
+        } catch (err) {
+          // Only re-elect a single shared retry flight when the LEADER flight itself aborted due to
+          // leader-local disconnect/deadline/revocation — NEVER on upstream Foundry HTTP 403/401/500/MCP errors
+          // and NEVER when this follower itself disconnected or timed out!
+          if (!existingFlight.leaderLocalFailure) {
+            throw err;
+          }
+          verifyCallerReadStillAuthorized(up, principal, auditCtx, binding);
+          if (reqDeadline !== undefined && reqDeadline <= performance.now()) {
+            throw new ReadBusyError();
+          }
+          continue;
+        }
+      }
+
+      const flightEntry = { promise: null, leaderLocalFailure: null };
+      flightEntry.promise = (async () => {
+        try {
+          const result = await callUpstreamMcpRaw(up, method, params, principal, binding, requestedProfile, auditCtx);
+          const latestKnownWm = getWatermarkCached(`${up.key}:${tokenSha}`)?.token ?? wmToken;
+          if (
+            config.readCacheTtlMs > 0 &&
+            result &&
+            !result.isError &&
+            latestKnownWm === wmToken &&
+            (writeEpochByOntology.get(up.key) ?? 0) === startWriteEpoch
+          ) {
+            if (readCache.size >= config.readCacheMaxEntries) {
+              const oldest = readCache.keys().next().value;
+              if (oldest !== undefined) readCache.delete(oldest);
+            }
+            readCache.set(cacheKey, {
+              ontKey: up.key,
+              result: structuredClone(result),
+              expiresAt: Date.now() + config.readCacheTtlMs,
+            });
+          }
+          return result;
+        } catch (err) {
+          if (isTrueLeaderLocalAbort(err)) {
+            flightEntry.leaderLocalFailure = err;
+            if (readInFlight.get(cacheKey) === flightEntry) {
+              readInFlight.delete(cacheKey);
+            }
+          }
           throw err;
         }
-        verifyCallerReadStillAuthorized(up, principal, auditCtx, binding);
-        if (reqDeadline !== undefined && reqDeadline <= performance.now()) {
-          throw new ReadBusyError();
+      })();
+
+      readInFlight.set(cacheKey, flightEntry);
+      try {
+        const leaderResult = await flightEntry.promise;
+        return structuredClone(leaderResult);
+      } finally {
+        if (readInFlight.get(cacheKey) === flightEntry) {
+          readInFlight.delete(cacheKey);
         }
-        return await callUpstreamMcpRaw(up, method, params, principal, binding, requestedProfile, auditCtx);
       }
     }
 
-    const flightPromise = (async () => {
-      const result = await callUpstreamMcpRaw(up, method, params, principal, binding, requestedProfile, auditCtx);
-      const latestKnownWm = getWatermarkCached(`${up.key}:${tokenSha}`)?.token ?? wmToken;
-      if (
-        config.readCacheTtlMs > 0 &&
-        result &&
-        !result.isError &&
-        latestKnownWm === wmToken &&
-        (writeEpochByOntology.get(up.key) ?? 0) === startWriteEpoch
-      ) {
-        if (readCache.size >= config.readCacheMaxEntries) {
-          const oldest = readCache.keys().next().value;
-          if (oldest !== undefined) readCache.delete(oldest);
-        }
-        readCache.set(cacheKey, {
-          ontKey: up.key,
-          result: structuredClone(result),
-          expiresAt: Date.now() + config.readCacheTtlMs,
-        });
-      }
-      return result;
-    })();
-
-    readInFlight.set(cacheKey, flightPromise);
-    try {
-      const leaderResult = await flightPromise;
-      return structuredClone(leaderResult);
-    } finally {
-      if (readInFlight.get(cacheKey) === flightPromise) {
-        readInFlight.delete(cacheKey);
-      }
-    }
+    return await callUpstreamMcpRaw(up, method, params, principal, binding, requestedProfile, auditCtx);
   }
 
   async function probeUpstreamHealth(up, deadline = undefined) {

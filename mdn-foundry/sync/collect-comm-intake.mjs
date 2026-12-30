@@ -1906,6 +1906,7 @@ export async function collectFeishuImChannel({ startDate, endDate, nowIso, env, 
 
   const allMsgs = [];
   let pageToken = null;
+  let truncated = false;
   const seenTokens = new Set();
   for (let page = 0; page < MAX_FEISHU_PAGES; page += 1) {
     const args = pageToken ? [...baseArgs, '--page-token', pageToken] : baseArgs;
@@ -1921,6 +1922,11 @@ export async function collectFeishuImChannel({ startDate, endDate, nowIso, env, 
     pageToken = pagination.page_token;
     if (!pageToken || seenTokens.has(pageToken)) {
       throw new Error('lark-cli im +messages-search returned invalid pagination cursor');
+    }
+    if (page === MAX_FEISHU_PAGES - 1) {
+      truncated = true;
+      warnings.push(`feishu_im pagination truncated at MAX_FEISHU_PAGES=${MAX_FEISHU_PAGES}`);
+      break;
     }
     seenTokens.add(pageToken);
   }
@@ -2052,11 +2058,13 @@ export async function collectFeishuImChannel({ startDate, endDate, nowIso, env, 
     });
   }
 
-  return { items: conversations, warnings };
+  return { items: conversations, warnings, meta: { complete: !truncated, truncated } };
 }
 
 export async function collectFeishuMailChannel({ startDate, endDate, startMs, endMs, nowIso, env, execJson } = {}) {
   const warnings = [];
+  let truncated = false;
+  let missingMessageDetails = 0;
   const runJson = execJson ?? ((cmd, args, opts) => execCommandJson(cmd, args, opts));
   const filterJson = JSON.stringify({
     time_range: {
@@ -2110,6 +2118,11 @@ export async function collectFeishuMailChannel({ startDate, endDate, startMs, en
       if (!pageToken || seenTokens.has(pageToken)) {
         throw new Error(`lark-cli mail +triage (${folder}) invalid pagination cursor`);
       }
+      if (page === MAX_MAIL_PAGES - 1) {
+        truncated = true;
+        warnings.push(`feishu_mail (${folder}) pagination truncated at MAX_MAIL_PAGES=${MAX_MAIL_PAGES}`);
+        break;
+      }
       seenTokens.add(pageToken);
     }
   }
@@ -2126,6 +2139,13 @@ export async function collectFeishuMailChannel({ startDate, endDate, startMs, en
     const messages = resp?.data?.messages ?? resp?.messages ?? [];
     if (!Array.isArray(messages)) {
       throw new Error('lark-cli mail +messages returned invalid payload');
+    }
+    const returnedIds = new Set(messages.map(m => m?.message_id).filter(Boolean));
+    for (const expectedId of batch) {
+      if (!returnedIds.has(expectedId)) {
+        missingMessageDetails += 1;
+        warnings.push(`feishu_mail +messages missing detail for ${expectedId}`);
+      }
     }
     for (const m of messages) {
       if (!m?.message_id) continue;
@@ -2217,11 +2237,22 @@ export async function collectFeishuMailChannel({ startDate, endDate, startMs, en
     });
   }
 
-  return { items: conversations, warnings };
+  return {
+    items: conversations,
+    warnings,
+    meta: {
+      complete: !truncated && missingMessageDetails === 0,
+      truncated,
+      missingMessageDetails,
+    },
+  };
 }
 
 export async function collectGmailChannel({ startDate, endDate, startMs, endMs, nowIso, env, execJson } = {}) {
   const warnings = [];
+  let truncated = false;
+  let metadataFailures = 0;
+  let fullBodyFailures = 0;
   const runJson = execJson ?? ((cmd, args, opts) => execCommandJson(cmd, args, opts));
   const bridge = process.env.MDN_GWS_BRIDGE || DEFAULT_GWS_BRIDGE_PATH;
   const gmailCall = (methodParts, params) =>
@@ -2276,11 +2307,17 @@ export async function collectGmailChannel({ startDate, endDate, startMs, endMs, 
       if (seenTokens.has(pageToken)) {
         throw new Error('Gmail messages list returned invalid pagination cursor');
       }
+      if (page === MAX_MAIL_PAGES - 1) {
+        truncated = true;
+        warnings.push(`gmail pagination truncated at MAX_MAIL_PAGES=${MAX_MAIL_PAGES}`);
+        break;
+      }
       seenTokens.add(pageToken);
     }
   }
 
-  // Phase 1: Metadata-first fetch in bounded batches (fault-tolerant per message so 1 bad message never kills Gmail)
+  // Phase 1: Metadata-first fetch in bounded batches (fault-tolerant per message so 1 bad message never kills Gmail,
+  // while explicitly surfacing any failed/incomplete detail in meta.complete = false so receipts fail closed!)
   const metadataRaw = await mapInBatches(messageIds, GMAIL_FETCH_CONCURRENCY, async mid => {
     try {
       const msg = await gmailCall(['messages', 'get'], {
@@ -2289,11 +2326,13 @@ export async function collectGmailChannel({ startDate, endDate, startMs, endMs, 
         metadataHeaders: GMAIL_METADATA_HEADERS,
       });
       if (msg?.id !== mid || !msg?.payload) {
+        metadataFailures += 1;
         warnings.push(`gmail metadata incomplete for ${mid}`);
         return null;
       }
       return msg;
     } catch (err) {
+      metadataFailures += 1;
       warnings.push(`gmail metadata skipped (${mid}): ${err instanceof Error ? err.message.slice(0, 120) : 'error'}`);
       return null;
     }
@@ -2328,11 +2367,13 @@ export async function collectGmailChannel({ startDate, endDate, startMs, endMs, 
     try {
       const msg = await gmailCall(['messages', 'get'], { id: mid, format: 'full' });
       if (msg?.id !== mid || !msg?.payload) {
+        fullBodyFailures += 1;
         warnings.push(`gmail full body incomplete for ${mid}`);
         return null;
       }
       return msg;
     } catch (err) {
+      fullBodyFailures += 1;
       warnings.push(`gmail full body skipped (${mid}): ${err instanceof Error ? err.message.slice(0, 120) : 'error'}`);
       return null;
     }
@@ -2426,7 +2467,19 @@ export async function collectGmailChannel({ startDate, endDate, startMs, endMs, 
     });
   }
 
-  return { items: conversations, warnings };
+  return {
+    items: conversations,
+    warnings,
+    meta: {
+      complete: !truncated && metadataFailures === 0 && fullBodyFailures === 0 &&
+        metadataMsgs.length === messageIds.length && fullMsgs.length === survivingIds.length,
+      truncated,
+      metadataFailures,
+      fullBodyFailures,
+      listedCount: messageIds.length,
+      survivingCount: survivingIds.length,
+    },
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -4679,6 +4732,7 @@ export async function collectAndIngest(options = {}) {
     personalRouteSince = null,
     wechatCollectorOptions = null,
     unifiedCachePath = null,
+    publishUnifiedSnapshot = undefined,
     busLockPath = null,
     now = new Date(),
   } = options;
@@ -4704,6 +4758,7 @@ export async function collectAndIngest(options = {}) {
   const personalFrom=personalEnabled?Math.max(startMs,Date.parse(personalRouteSince)):NaN;
   let localImages=[], pendingImages=0;
   let wechatMeta = null;
+  const channelMetaByChannel = {};
   const channelErrors = {};
   const channelWarnings = {};
   let fixtureGraph = null;
@@ -4777,12 +4832,15 @@ export async function collectAndIngest(options = {}) {
                   sessionLastAt: sc.sessionLastAt ?? null,
                 })),
               } : null;
+            } else if (result.meta && typeof result.meta === 'object') {
+              channelMetaByChannel[ch] = { ...result.meta };
             }
             if (result.warnings?.length) {
               channelWarnings[ch] = result.warnings.map(w => desensitizeIntakeText(w, 200)).filter(Boolean);
             }
           } catch (error) {
             collectedByChannel[ch] = [];
+            channelMetaByChannel[ch] = { complete: false };
             channelErrors[ch] = desensitizeIntakeText(
               error instanceof Error ? error.message : String(error),
               240,
@@ -4916,7 +4974,8 @@ export async function collectAndIngest(options = {}) {
   let unifiedBusSnapshot = null;
   const wechatCoveragePartial = Boolean(
     wechatMeta &&
-      (wechatMeta.stale ||
+      (!(Number(wechatMeta.checkedChatCount) > 0) ||
+        wechatMeta.stale ||
         (wechatMeta.unknownShards?.length ?? 0) > 0 ||
         (wechatMeta.staleChatCount ?? 0) > 0 ||
         (wechatMeta.staleChats?.length ?? 0) > 0 ||
@@ -4926,8 +4985,21 @@ export async function collectAndIngest(options = {}) {
   if (unifiedChannelStatus.wechat === 'ok' && wechatCoveragePartial) {
     unifiedChannelStatus.wechat = 'partial';
   }
+  if (unifiedChannelStatus.gmail === 'ok' && channelMetaByChannel.gmail?.complete === false) {
+    unifiedChannelStatus.gmail = 'partial';
+  }
   const wechatSnapshotPublishable = ['ok', 'partial'].includes(unifiedChannelStatus.wechat);
-  if (!fixturePath && !fixtureData && (wechatSnapshotPublishable || unifiedChannelStatus.gmail === 'ok')) {
+  const shouldPublishUnifiedSnapshot =
+    publishUnifiedSnapshot === true ||
+    (publishUnifiedSnapshot !== false && (mode === 'apply' || Boolean(unifiedCachePath)));
+  const effectiveUnifiedCachePath =
+    unifiedCachePath || (options.homeDir ? join(options.homeDir, 'state', 'unified-channel-cache.json') : null);
+  if (
+    shouldPublishUnifiedSnapshot &&
+    !fixturePath &&
+    !fixtureData &&
+    (wechatSnapshotPublishable || unifiedChannelStatus.gmail === 'ok')
+  ) {
     try {
       const companyRoutedRawKeys = {};
       const COMPANY_CLAIMED = new Set([
@@ -5073,7 +5145,7 @@ export async function collectAndIngest(options = {}) {
             gmail: unifiedChannelStatus.gmail === 'ok' ? collectedByChannel.gmail ?? [] : [],
           },
         },
-        unifiedCachePath ? { cachePath: unifiedCachePath } : undefined,
+        effectiveUnifiedCachePath ? { cachePath: effectiveUnifiedCachePath } : undefined,
       );
     } catch (err) {
       channelWarnings.unified_bus = [
@@ -5301,10 +5373,49 @@ export async function collectAndIngest(options = {}) {
     plannedCountsByChannel[ch] = plan.planned.filter(item => item.channel === ch).length;
   }
 
+  const incompleteChannels = channels.filter(
+    ch =>
+      Object.hasOwn(channelErrors, ch) ||
+      channelMetaByChannel[ch]?.complete === false ||
+      (ch === 'wechat' && (!wechatMeta || wechatCoveragePartial)),
+  );
+  const cloudCoveragePartial = channels.some(
+    ch => ch !== 'wechat' && channelMetaByChannel[ch]?.complete === false,
+  );
+  const anyCoveragePartial = wechatCoveragePartial || cloudCoveragePartial;
   const hasErrors = Object.keys(channelErrors).length > 0 || ingestErrors.length > 0;
+  const combinedChannelMeta = {
+    ...channelMetaByChannel,
+    ...(wechatMeta
+      ? {
+          wechat: {
+            complete: !wechatCoveragePartial,
+            stale: Boolean(wechatMeta.stale),
+            // The snapshot is atomic. If it failed to publish, keep the
+            // route counts but never claim the eligible bodies reached it.
+            messageCounts: unifiedBusSnapshot ? wechatMeta.messageCounts
+              : { ...wechatMeta.messageCounts, published: 0, beyond100: 0 },
+            unknownShards: wechatMeta.unknownShards ?? [],
+            checkedChatCount: wechatMeta.checkedChatCount,
+            ...(wechatMeta.limitedChatCount ? { limitedChatCount: wechatMeta.limitedChatCount } : {}),
+            ...(wechatMeta.undatedMessages ? { undatedMessages: wechatMeta.undatedMessages } : {}),
+            ...(wechatMeta.identityHolds ? { identityHolds: wechatMeta.identityHolds } : {}),
+            staleChatCount: wechatMeta.staleChatCount,
+            staleChats: wechatMeta.staleChats,
+            lagDiagnostics: wechatMeta.lagDiagnostics,
+            ...(wechatMeta.daemonSearch ? { daemonSearch: wechatMeta.daemonSearch } : {}),
+            ftsFailureCount: wechatMeta.ftsFailureCount,
+            ftsFallbackUsed: Boolean(wechatMeta.ftsFallbackUsed),
+            ftsRecoveredThreads: Number(wechatMeta.ftsRecoveredThreads ?? 0),
+            ftsRecoveredMessages: Number(wechatMeta.ftsRecoveredMessages ?? 0),
+            ftsLatestTs: wechatMeta.ftsLatestTs ?? null,
+          },
+        }
+      : {}),
+  };
   const report = {
-    status: hasErrors ? 'partial_error' : wechatCoveragePartial ? 'partial_coverage' : 'ok',
-    coverageStatus: wechatCoveragePartial ? 'partial' : 'complete',
+    status: hasErrors ? 'partial_error' : anyCoveragePartial ? 'partial_coverage' : 'ok',
+    coverageStatus: anyCoveragePartial ? 'partial' : 'complete',
     mode,
     collectedAt: nowIso,
     windowHours,
@@ -5316,6 +5427,7 @@ export async function collectAndIngest(options = {}) {
     gatewayRelease,
     checkpointPath: checkpointPath ?? null,
     collectedCountsByChannel,
+    ...(incompleteChannels.length > 0 ? { incompleteChannels } : {}),
     plannedCount: plan.planned.length,
     plannedCountsByChannel,
     skippedCheckpoint: plan.skippedCheckpoint.length,
@@ -5324,33 +5436,7 @@ export async function collectAndIngest(options = {}) {
     executedWrites: executedIngests.length,
     executedIngests,
     unifiedBusSnapshot,
-    ...(wechatMeta
-      ? {
-          channelMeta: {
-            wechat: {
-              stale: Boolean(wechatMeta.stale),
-              // The snapshot is atomic. If it failed to publish, keep the
-              // route counts but never claim the eligible bodies reached it.
-              messageCounts: unifiedBusSnapshot ? wechatMeta.messageCounts
-                : { ...wechatMeta.messageCounts, published: 0, beyond100: 0 },
-              unknownShards: wechatMeta.unknownShards ?? [],
-              checkedChatCount: wechatMeta.checkedChatCount,
-              ...(wechatMeta.limitedChatCount ? { limitedChatCount: wechatMeta.limitedChatCount } : {}),
-              ...(wechatMeta.undatedMessages ? { undatedMessages: wechatMeta.undatedMessages } : {}),
-              ...(wechatMeta.identityHolds ? { identityHolds: wechatMeta.identityHolds } : {}),
-              staleChatCount: wechatMeta.staleChatCount,
-              staleChats: wechatMeta.staleChats,
-              lagDiagnostics: wechatMeta.lagDiagnostics,
-              ...(wechatMeta.daemonSearch ? { daemonSearch: wechatMeta.daemonSearch } : {}),
-              ftsFailureCount: wechatMeta.ftsFailureCount,
-              ftsFallbackUsed: Boolean(wechatMeta.ftsFallbackUsed),
-              ftsRecoveredThreads: Number(wechatMeta.ftsRecoveredThreads ?? 0),
-              ftsRecoveredMessages: Number(wechatMeta.ftsRecoveredMessages ?? 0),
-              ftsLatestTs: wechatMeta.ftsLatestTs ?? null,
-            },
-          },
-        }
-      : {}),
+    ...(Object.keys(combinedChannelMeta).length > 0 ? { channelMeta: combinedChannelMeta } : {}),
     personalRoute,
     channelErrors,
     channelWarnings,
