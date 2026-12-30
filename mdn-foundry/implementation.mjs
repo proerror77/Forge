@@ -3443,14 +3443,14 @@ function summarizeOpportunities(items, sales) {
   };
 }
 
-async function listActiveOpportunities({
+async function queryActiveOpportunities({
   ownerPersonId,
   ownerName,
   stage,
   pipelineTrack,
   opportunityType,
   excludeRecruiting = false,
-} = {}, { objects }) {
+} = {}, { objects }, includeSummary) {
   const allOpps = await objects.queryAll({ type: 'Opportunity', ...(stage ? { where: { stage } } : {}) });
   const stageFiltered = allOpps.filter(opp => {
     if (!stage && OPPORTUNITY_TERMINAL_STAGES.has(opp.properties.stage)) return false;
@@ -3476,7 +3476,7 @@ async function listActiveOpportunities({
     const referredByPerson = referrersByOpp.get(opp.ref.id)?.[0] ?? null;
     if (ownerPersonId && ownerPerson?.ref.id !== ownerPersonId) continue;
     if (ownerName && ownerPerson?.properties.name !== ownerName) continue;
-    if (opp.properties.pipelineTrack === 'client_sales' && opp.properties.confirmationState === 'confirmed' &&
+    if (includeSummary && opp.properties.pipelineTrack === 'client_sales' && opp.properties.confirmationState === 'confirmed' &&
         !isRecruitingOpportunity(opp.properties)) {
       sales.push(opp.properties);
     }
@@ -3497,7 +3497,7 @@ async function listActiveOpportunities({
       referredByPersonRef: referredByPerson?.ref ?? null,
       referredByPersonName: referredByPerson?.properties.name ?? null,
       pipelineTrack: opp.properties.pipelineTrack ?? null,
-      confirmationState: opp.properties.confirmationState ?? 'unknown',
+      ...(includeSummary && { confirmationState: opp.properties.confirmationState ?? 'unknown' }),
       opportunityType: opp.properties.opportunityType ?? null,
       amount,
       currency,
@@ -3510,7 +3510,8 @@ async function listActiveOpportunities({
     });
   }
   items.sort((a, b) => (b.amount ?? -1) - (a.amount ?? -1) || a.id.localeCompare(b.id));
-  return summarizeOpportunities(items, sales);
+  if (includeSummary) return summarizeOpportunities(items, sales);
+  return { count: items.length, totalsByCurrency: opportunityTotals(items), items };
 }
 
 async function listPendingAcceptances({ projectId } = {}, { objects }) {
@@ -3666,7 +3667,7 @@ async function buildExecutiveOverview({ referenceTime, withinDays = 14 } = {}, c
     () => objects.queryAll({ type: 'Project' }),
     () => listPendingDecisions({}, context),
     () => listAttentionCommitments({ referenceTime, withinDays }, context),
-    () => listActiveOpportunities({}, context),
+    () => queryActiveOpportunities({}, context, true),
     () => listPendingAcceptances({}, context),
     () => listOwnedProductsAndAssets({}, context),
     () => objects.queryAll({ type: 'ProjectSummary', where: { status: 'active' } }),
@@ -12218,7 +12219,7 @@ export function register() {
     // Executive read-only query functions
     ['ListPendingDecisions', listPendingDecisions],
     ['ListAttentionCommitments', listAttentionCommitments],
-    ['ListActiveOpportunities', listActiveOpportunities],
+    ['ListActiveOpportunities', (input, context) => queryActiveOpportunities(input, context, false)],
     ['ListPendingAcceptances', listPendingAcceptances],
     ['ListOwnedProductsAndAssets', listOwnedProductsAndAssets],
     ['GetExecutiveOverview', getExecutiveOverview],

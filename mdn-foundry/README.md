@@ -67,10 +67,10 @@ flowchart LR
 | --- | --- | --- |
 | `ListPendingDecisions` | 1. 哪些事项待我决定？ | 待决定列表 + `deciderName`、`deciderPersonRef`、`projectRef` |
 | `ListAttentionCommitments` | 2. 哪些承诺受阻或临近到期？ | 未兑现承诺 + `recipientName`/`recipientOrgRef`、`primaryOwnerName`/`ownerPersonRef` 及阻塞明细 |
-| `ListActiveOpportunities` | 3. 哪些商机正在推进？ | 按业务轨道、确认状态和币种分组（`byTrackAndConfirmation`）。`confirmedClientSales` 只统计已确认的客户销售，排除类型或商业分群标注为招聘的记录，即使其轨道为客户销售。原轨道分组仍保留这些记录。`count` 和 `totalsByCurrency` 仍包含筛选后的所有机会，包括招聘和暂定记录。未提供的确认状态为 `unknown`，金额不可见或明确标记为 `unpriced` 时不计入汇总。零金额和未标记定价状态的历史数字金额照常统计。 |
+| `ListActiveOpportunities` | 3. 哪些商机正在推进？ | 返回 `count`、`totalsByCurrency` 和 `items`。总数和金额包含筛选后的所有机会，包括招聘和暂定记录。 |
 | `ListPendingAcceptances` | 4. 哪些交付物已提交待验收？ | 基于 `CommitmentCurrentDelivery` 链接的待验收交付版本及规范责任人/对象名 |
 | `ListOwnedProductsAndAssets` | 5. 自有产品目标与公司资产现状？ | 自有产品（含委托/执行方组织名）与资产台账 + `ownerName`/`maintainerName` 及对应 `ref` |
-| `GetExecutiveOverview` | 标准经营首页聚合 | 汇总五问与摘要/商业节点计数；**始终排除** `executive_only` 摘要与 `client_confidential` 项目及其关联项（`disclosureContext: 'standard'`） |
+| `GetExecutiveOverview` | 标准经营首页聚合 | 汇总五问与摘要、商业节点计数。`activeOpportunities` 按业务轨道、确认状态和币种分组（`byTrackAndConfirmation`）。`confirmedClientSales` 只统计已确认的客户销售，排除类型或商业分群标注为招聘的记录。确认状态缺失时为 `unknown`，不可见或未定价的金额不计入汇总。**始终排除** `executive_only` 摘要与 `client_confidential` 项目及其关联项（`disclosureContext: 'standard'`） |
 | `GetExecutiveOverviewIncludingRestricted` | 全量经营首页聚合 | 与 `GetExecutiveOverview` 返回结构一致，包含 `executive_only` 摘要与 `client_confidential` 项目（`disclosureContext: 'restricted_included'`）；**严格通过 Foundry Grants 与 Gateway 白名单仅授予 `operator` / `operator_reviewer`** |
 
 > **原生 Object Set API 使用指南**：
