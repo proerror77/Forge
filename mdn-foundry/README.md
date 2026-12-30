@@ -79,6 +79,16 @@ flowchart LR
 > - 多跳 Search Around：`POST /ontology/services/evaluate_set`（如 `{ op: 'traverse', set: { op: 'query', query: { type: 'Blockable' } }, path: [{ link: 'blockingDependencies', as: 'Blockable' }] }`）；
 > - 原生分组聚合：`POST /ontology/services/aggregate_set`（如按 `currency` 对 `Opportunity` 做 `sum(amount)`）。
 
+## 在 CRM 审批台复核待跟进线程
+
+每 10 分钟的审批值班会把当前 `follow_up_due` 线程和最近一次同名提案流程一起写入本机 `state/crm-approval-watch.json`。操作员和独立审阅人登录审批台后，在「外联复核」查看当前仍可见的线程。若快照已滞后，先核查值班任务和最近一次成功时间。
+
+- 有未结束流程时，先查看原任务或审批，避免重复提审。
+- 已取消的继续保留停止决定。过期、失败或缺少流程时，业务负责人先核对客户回复、派发记录与现有审批，决定是否结案或另行提审。
+- 流程完成但线程仍待跟进时，核对本轮业务回执。历史派发和 Agent 任务完成均不能单独证明本轮已经联系客户。
+
+值班只发本机汇总提醒，不重放提案、不联系客户、不修改业务对象。线程离开待跟进状态后会从清单移除。
+
 ## 用 Foundry `v0.10.0` 验证
 
 本版本核对的引擎为 **Foundry `v0.10.0`**（源码提交 `0e6aca9`），使用本地已构建的 `dist/engine` 打包并通过回环地址临时 PostgreSQL 17 实跑验证。
