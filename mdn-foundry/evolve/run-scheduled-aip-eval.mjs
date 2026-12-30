@@ -11,9 +11,14 @@
  *   3. Verifies MDNCompany Foundry Model Clearance fail-closed contract (INTERNAL allowed, CONFIDENTIAL denied).
  *   4. Persists zero-PII summary receipt to ~/.mdn-company/state/aip-eval-latest.json (0600).
  */
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import {
+  SEO_GEO_EVALUATION_SUITE_SPEC,
+  ensureSeoGeoEvaluationSuite,
+} from '../deploy/activate-v080-seo-geo.mjs';
 
 const COMPANY_HOME = process.env.MDN_COMPANY_HOME || join(homedir(), '.mdn-company');
 const PERSONAL_HOME = process.env.MDN_PERSONAL_HOME || join(homedir(), '.mdn-personal');
@@ -95,25 +100,59 @@ const AGENT_EVAL_TARGETS = [
   },
 ];
 
-async function runFoundryEvalSuites(label, baseUrl, token) {
-  const list = await jsonReq('POST', `${baseUrl}/ontology/services/evaluation_suites`, token, {});
+export function isStaleTrialEvidenceConflict(err) {
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  return /\bHTTP 409\b/.test(msg) && /Trial evidence changed;\s*refresh the case/i.test(msg);
+}
+
+async function queryAllViaGateway(jsonReqFn, baseUrl, token, query) {
+  const maxItems = query?.limit ?? 200;
+  const pageLimit = Math.min(maxItems, 100);
+  const all = [];
+  let cursor;
+  do {
+    const res = await jsonReqFn('POST', `${baseUrl}/ontology/query`, token, {
+      query: {
+        ...query,
+        limit: pageLimit,
+        ...(cursor ? { cursor } : {}),
+      },
+    });
+    all.push(...(res?.items ?? []));
+    cursor = res?.nextCursor ?? undefined;
+  } while (cursor && all.length < maxItems);
+  return all.slice(0, maxItems);
+}
+
+export async function runFoundryEvalSuites(
+  label,
+  baseUrl,
+  token,
+  { jsonReqFn = jsonReq, retryDelayMs = 2500 } = {},
+) {
+  const list = await jsonReqFn('POST', `${baseUrl}/ontology/services/evaluation_suites`, token, {});
   const suites = list.suites || [];
   const results = [];
   for (const s of suites) {
     const t0 = Date.now();
+    let activeRevision = s.revision;
+    let evidenceRefreshedFromRevision = null;
     let lastErr = null;
     for (let attempt = 1; attempt <= 2; attempt += 1) {
       try {
-        const run = await jsonReq('POST', `${baseUrl}/ontology/services/run_evaluation_suite`, token, {
+        const run = await jsonReqFn('POST', `${baseUrl}/ontology/services/run_evaluation_suite`, token, {
           id: s.id,
-          revision: s.revision,
+          revision: activeRevision,
         });
         const rejected = (run.summary || []).reduce((acc, item) => acc + Number(item.rejected || 0), 0);
         results.push({
           ontology: label,
           suiteId: s.id,
           name: s.name,
-          revision: s.revision,
+          revision: activeRevision,
+          ...(evidenceRefreshedFromRevision !== null
+            ? { evidenceRefreshedFromRevision }
+            : {}),
           runId: run.run,
           release: run.release,
           experimentDigest: run.experimentDigest,
@@ -125,8 +164,44 @@ async function runFoundryEvalSuites(label, baseUrl, token) {
         lastErr = null;
         break;
       } catch (err) {
+        if (
+          evidenceRefreshedFromRevision === null &&
+          label === 'MDNCompany' &&
+          s.name === SEO_GEO_EVALUATION_SUITE_SPEC.name &&
+          isStaleTrialEvidenceConflict(err)
+        ) {
+          try {
+            const refreshed = await ensureSeoGeoEvaluationSuite({
+              svc: (name, payload = {}) =>
+                jsonReqFn('POST', `${baseUrl}/ontology/services/${name}`, token, payload),
+              queryAll: query => queryAllViaGateway(jsonReqFn, baseUrl, token, query),
+              activeGrowthHypothesesSetId: s.machinerySet ?? undefined,
+              runSuite: false,
+              requireSetCases: Boolean(s.machinerySet),
+              existingSuite: { id: s.id, revision: activeRevision },
+            });
+            if (!Number.isInteger(refreshed?.revision) || refreshed.revision <= activeRevision) {
+              throw new Error(
+                `Refreshed ${s.name} did not advance revision (${String(refreshed?.revision)} <= ${activeRevision})`,
+              );
+            }
+            evidenceRefreshedFromRevision = activeRevision;
+            activeRevision = refreshed.revision;
+            lastErr = null;
+            attempt = 0;
+            continue;
+          } catch (refreshErr) {
+            lastErr = refreshErr;
+            break;
+          }
+        }
         lastErr = err;
-        if (attempt < 2) await new Promise(r => setTimeout(r, 2500));
+        const msg = err instanceof Error ? err.message : String(err);
+        if (attempt < 2 && !/\bHTTP 4\d\d\b/.test(msg)) {
+          await new Promise(r => setTimeout(r, retryDelayMs));
+        } else if (/\bHTTP 4\d\d\b/.test(msg)) {
+          break;
+        }
       }
     }
     if (lastErr) {
@@ -134,7 +209,10 @@ async function runFoundryEvalSuites(label, baseUrl, token) {
         ontology: label,
         suiteId: s.id,
         name: s.name,
-        revision: s.revision,
+        revision: activeRevision,
+        ...(evidenceRefreshedFromRevision !== null
+          ? { evidenceRefreshedFromRevision }
+          : {}),
         passed: false,
         error: lastErr instanceof Error ? lastErr.message : String(lastErr),
         durationMs: Date.now() - t0,
@@ -323,7 +401,19 @@ async function main() {
   if (!allPassed) process.exit(1);
 }
 
-main().catch(err => {
-  console.error(err instanceof Error ? err.stack ?? err.message : String(err));
-  process.exit(1);
-});
+const isDirectRun =
+  Boolean(process.argv[1]) &&
+  (() => {
+    try {
+      return import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href;
+    } catch {
+      return import.meta.url === pathToFileURL(process.argv[1]).href;
+    }
+  })();
+
+if (isDirectRun) {
+  main().catch(err => {
+    console.error(err instanceof Error ? err.stack ?? err.message : String(err));
+    process.exit(1);
+  });
+}

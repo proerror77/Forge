@@ -32,6 +32,7 @@ test('catalog probe exposes runtimeQueue counts matching restart-runtime.mjs and
   assert.deepEqual(companyPublicationCatalogPrivileges.tasks, ['SELECT', 'UPDATE']);
   assert.deepEqual(companyPublicationCatalogPrivileges.index_transactions, ['SELECT']);
   assert.deepEqual(companyPublicationCatalogPrivileges.workflow_runs, ['SELECT', 'UPDATE']);
+  assert.deepEqual(companyPublicationCatalogPrivileges.workflow_steps, ['SELECT']);
   assert.deepEqual(runtimeQueueBlockerStates, {
     tasks: ['submitted', 'working', 'input-required'],
     indexTransactions: ['pending', 'working', 'failed'],
@@ -43,7 +44,7 @@ test('catalog probe exposes runtimeQueue counts matching restart-runtime.mjs and
   const storageId = randomUUID();
   const release = sha('synthetic-release-081');
   let authorized = true;
-  let queueCounts = { tasks: 0, indexTransactions: 0, workflowRuns: 4, actionEffects: 0 };
+  let queueCounts = { tasks: 0, indexTransactions: 0, workflowRuns: 4, actionEffects: 0, migratableWaitingApprovals: 2 };
 
   const fakeDb = {
     schema: 'eigos_v030',
@@ -61,11 +62,16 @@ test('catalog probe exposes runtimeQueue counts matching restart-runtime.mjs and
         };
       }
       if (sql.includes('workflow_runs') && sql.includes('action_effects')) {
+        assert.match(sql, /tasks\s+WHERE ontology = 'MDNCompany'/);
+        assert.match(sql, /index_transactions\s+WHERE ontology = 'MDNCompany'/);
+        assert.match(sql, /workflow_runs\s+WHERE ontology = 'MDNCompany'/);
+        assert.match(sql, /action_effects\s+WHERE ontology = 'MDNCompany'/);
         assert.deepEqual(params, [
           ['submitted', 'working', 'input-required'],
           ['pending', 'working', 'failed'],
           ['pending', 'working', 'failed', 'waiting-proposal', 'waiting-approval'],
           ['pending', 'working'],
+          release,
         ]);
         return { rows: [queueCounts] };
       }
@@ -98,7 +104,7 @@ test('catalog probe exposes runtimeQueue counts matching restart-runtime.mjs and
   assert.equal(okBody.authorized, true);
   assert.equal(okBody.release, release);
   assert.deepEqual(okBody.runtimeQueue, {
-    blockers: 4, tasks: 0, indexTransactions: 0, workflowRuns: 4, actionEffects: 0,
+    blockers: 4, tasks: 0, indexTransactions: 0, workflowRuns: 4, actionEffects: 0, migratableWaitingApprovals: 2,
   });
 
   authorized = false;
@@ -308,6 +314,7 @@ async function setupRolloutHarness(t) {
     counters: {
       prepares: 0,
       activations: 0,
+      activatePayloads: [],
       recoveryActivations: 0,
       supersedes: 0,
       supersedePayloads: [],
@@ -597,6 +604,7 @@ async function setupRolloutHarness(t) {
         });
       }
       state.counters.activations += 1;
+      state.counters.activatePayloads.push(body);
       if (service === 'activate_prepared_solution_recovery') state.counters.recoveryActivations += 1;
       const inst = state.installations.find(i => i.id === body.installationId);
       for (const row of state.installations) {
@@ -1395,4 +1403,55 @@ test('apollo slot staging permits runtime/sync/comm-intake-archive.required.json
     }),
     true,
   );
+});
+
+test('allowLiveApprovals allows rollout when runtimeQueue blockers are solely migratableWaitingApprovals and blocks active queue work', async t => {
+  const h = await setupRolloutHarness(t);
+  await h.writeConfig(h.plans.planDigestR3);
+
+  // 1) Default rollout blocks even when all blockers are migratableWaitingApprovals
+  h.state.runtimeQueue = {
+    blockers: 2,
+    tasks: 0,
+    indexTransactions: 0,
+    workflowRuns: 2,
+    actionEffects: 0,
+    migratableWaitingApprovals: 2,
+  };
+  const blockedDefault = await h.runPhase('preflight', h.baseInput);
+  assert.equal(blockedDefault.code, 2);
+  assert.equal(blockedDefault.reason, 'RUNTIME_QUEUE_NOT_EMPTY');
+
+  // 2) Even with allowLiveApprovals=true, non-approval active work still blocks fail-closed
+  h.state.runtimeQueue = {
+    blockers: 3,
+    tasks: 1,
+    indexTransactions: 0,
+    workflowRuns: 2,
+    actionEffects: 0,
+    migratableWaitingApprovals: 2,
+  };
+  const blockedActiveTask = await h.runPhase('preflight', { ...h.baseInput, allowLiveApprovals: true });
+  assert.equal(blockedActiveTask.code, 2);
+  assert.equal(blockedActiveTask.reason, 'RUNTIME_QUEUE_NOT_EMPTY');
+
+  // 3) With allowLiveApprovals=true and blockers === migratableWaitingApprovals, preflight + apply succeed and forward online + allowLiveApprovals
+  h.state.runtimeQueue = {
+    blockers: 2,
+    tasks: 0,
+    indexTransactions: 0,
+    workflowRuns: 2,
+    actionEffects: 0,
+    migratableWaitingApprovals: 2,
+  };
+  const ready = await h.runPhase('preflight', { ...h.baseInput, allowLiveApprovals: true });
+  assert.equal(ready.code, 0, JSON.stringify(ready));
+  assert.equal(ready.status, 'ready');
+
+  const applied = await h.runPhase('apply', { ...h.baseInput, allowLiveApprovals: true });
+  assert.equal(applied.code, 0, JSON.stringify(applied));
+  assert.equal(applied.status, 'applied');
+  assert.equal(h.state.counters.activatePayloads.length, 1);
+  assert.equal(h.state.counters.activatePayloads[0].online, true);
+  assert.equal(h.state.counters.activatePayloads[0].allowLiveApprovals, true);
 });
