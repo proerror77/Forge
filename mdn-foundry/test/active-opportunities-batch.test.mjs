@@ -123,7 +123,6 @@ test('过滤后才扩展关联，兼容没有 followBatch 的环境，空集不�
   assert.ok(!previous.singles.includes('2'));
   assert.deepEqual(await list({ stage: 'lost' }, current), {
     count: 0, totalsByCurrency: [], items: [],
-    byTrackAndConfirmation: [], confirmedClientSales: { count: 0, totalsByCurrency: [] },
   });
   assert.equal(current.batches.length, 1);
 });
@@ -297,7 +296,11 @@ test('外联上下文的单条可选组织关联失败时仍能返回商机', as
   assert.equal(result.organization, null);
 });
 
-test('清单和两份首页区分确认状态、业务轨道和币种，汇总只包含可见的筛选结果', async () => {
+async function overviewOpportunities(objects) {
+  return (await register().handlers.get('GetExecutiveOverview')({}, { objects })).activeOpportunities;
+}
+
+test('工作流沿用原商机清单，两份经营总览单独汇总确认状态、业务轨道和币种', async () => {
   const { ontology } = await import('../ontology.mjs');
   const rows = [
     ['a', 'client_sales', 'confirmed', 100, 'CNY'],
@@ -311,7 +314,12 @@ test('清单和两份首页区分确认状态、业务轨道和币种，汇总�
     async queryAll({ type }) { return type === 'Opportunity' ? rows : []; },
     async follow() { return []; },
   };
-  const selected = await list({}, { objects });
+  const selected = await overviewOpportunities(objects);
+  const listing = await list({}, { objects });
+  assert.deepEqual(listing, {
+    count: selected.count, totalsByCurrency: selected.totalsByCurrency,
+    items: selected.items.map(({ confirmationState, ...item }) => item),
+  });
   assert.equal(selected.count, 5);
   assert.deepEqual(selected.totalsByCurrency, [
     { currency: 'CNY', totalAmount: 1000 }, { currency: 'USD', totalAmount: 35 },
@@ -327,7 +335,11 @@ test('清单和两份首页区分确认状态、业务轨道和币种，汇总�
     { pipelineTrack: 'unknown', confirmationState: 'unknown', count: 1, totalsByCurrency: [] },
   ]);
   const contract = name => ontology.functionTypes.find(f => f.apiName === name).returns;
-  const schema = contract('ListActiveOpportunities');
+  const listingSchema = contract('ListActiveOpportunities');
+  assert.deepEqual(Object.keys(listingSchema.properties).sort(), ['count', 'items', 'totalsByCurrency']);
+  assert.ok(!Object.hasOwn(listingSchema.properties.items.items.properties, 'confirmationState'));
+  assert.ok(!listingSchema.properties.items.items.required.includes('confirmationState'));
+  const schema = contract('GetExecutiveOverview').properties.activeOpportunities;
   assert.ok(schema.properties.items.items.required.includes('confirmationState'));
   assert.deepEqual(Object.keys(schema.properties).sort(), Object.keys(selected).sort());
   for (const name of ['GetExecutiveOverview', 'GetExecutiveOverviewIncludingRestricted']) {
@@ -335,10 +347,9 @@ test('清单和两份首页区分确认状态、业务轨道和币种，汇总�
     assert.deepEqual((await register().handlers.get(name)({}, { objects })).activeOpportunities, selected);
   }
   const recruiting = await list({ pipelineTrack: 'talent_recruiting' }, { objects });
-  assert.deepEqual(recruiting.confirmedClientSales, { count: 0, totalsByCurrency: [] });
-  assert.equal(recruiting.byTrackAndConfirmation.length, 1);
+  assert.deepEqual(recruiting.items.map(item => item.id), ['c']);
   for (const item of rows) delete item.properties.amount;
-  const masked = await list({}, { objects });
+  const masked = await overviewOpportunities(objects);
   assert.deepEqual(masked.totalsByCurrency, []);
   assert.deepEqual(masked.confirmedClientSales.totalsByCurrency, []);
   assert.ok(masked.byTrackAndConfirmation.every(group => group.totalsByCurrency.length === 0));
@@ -359,8 +370,9 @@ test('明确未定价时不累计旧金额，保留可见的零金额和历史�
   const objects = confirmedSalesFixture([
     { amount: 700, pricingStatus: 'unpriced' }, { amount: 20 }, { amount: 0, currency: 'USD' }, {},
   ]);
-  const result = await list({}, { objects });
+  const result = await overviewOpportunities(objects);
   const totals = [{ currency: 'CNY', totalAmount: 20 }, { currency: 'USD', totalAmount: 0 }];
+  assert.deepEqual((await list({}, { objects })).totalsByCurrency, totals);
   assert.deepEqual(result.totalsByCurrency, totals);
   assert.deepEqual(result.byTrackAndConfirmation[0].totalsByCurrency, totals);
   assert.deepEqual(result.confirmedClientSales, { count: 4, totalsByCurrency: totals });
@@ -371,7 +383,7 @@ test('已确认销售排除与销售轨道冲突的招聘标识，全量和原�
     { amount: 20 }, { amount: 40, opportunityType: 'recruiting' },
     { amount: 60, mlCommercialSegment: 'recruiting_pipeline' },
   ]);
-  const result = await list({}, { objects });
+  const result = await overviewOpportunities(objects);
   assert.deepEqual(result.confirmedClientSales, { count: 1, totalsByCurrency: [{ currency: 'CNY', totalAmount: 20 }] });
   assert.equal(result.count, 3);
   assert.deepEqual(result.byTrackAndConfirmation, [{

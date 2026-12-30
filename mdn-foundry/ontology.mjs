@@ -284,8 +284,8 @@ const functionTypes = structuredClone([
   ...seoGeoFunctionTypes,
 ]);
 
-// 三个查询共享同一份经营口径，保留原 count 和 totalsByCurrency 供旧调用方使用。
-const opportunityList = functionTypes.find(fn => fn.apiName === 'ListActiveOpportunities').returns;
+// 工作流按完整返回结构检查兼容性，经营总览只扩展自己的副本。
+const opportunityList = structuredClone(functionTypes.find(fn => fn.apiName === 'ListActiveOpportunities').returns);
 const confirmationState = {
   type: 'string',
   enum: [...sharedProperties.find(p => p.apiName === 'confirmationState').schema.enum, 'unknown'],
