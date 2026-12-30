@@ -5777,6 +5777,24 @@ async function reconcileOutreachThreadInGraph(graph, {
   const outMs = effOutbound ? Date.parse(effOutbound) : 0;
   const inMs = effInbound ? Date.parse(effInbound) : 0;
   const newActivity = !prior || (inMs >= outMs ? effInbound !== priorInbound : effOutbound !== priorOutbound);
+  const sameInbound = inMs >= outMs && Date.parse(observedInbound) === inMs;
+  const sameActivity = sameInbound || (outMs > inMs && Date.parse(observedOutbound) === outMs);
+
+  // 单边补录会保留另一端的关联，写入和结算前校验最终归属。
+  let scopeOpportunity = opportunity;
+  if ((newActivity || sameActivity) && (organization || opportunity)) {
+    let scopeOrganization = organization;
+    if (prior && !organization) scopeOrganization = (await graph.follow(threadObjRef, 'organization'))[0]?.ref;
+    if (prior && !opportunity) scopeOpportunity = (await graph.follow(threadObjRef, 'opportunity'))[0]?.ref;
+    if (scopeOrganization && scopeOpportunity) {
+      const [company] = await graph.follow(scopeOpportunity, 'organization');
+      if (company && company.ref.id !== scopeOrganization.id) {
+        if (!prior) throw new Error('外联线程的公司与商机归属冲突');
+        return threadObjRef;
+      }
+    }
+  }
+  const replyScope = scopeOpportunity || organization;
 
   let replyState = forceReplyState;
   let cadenceStage = prior?.properties.cadenceStage ?? 'initial';
@@ -5853,10 +5871,8 @@ async function reconcileOutreachThreadInGraph(graph, {
   const safeName = (name || `${peerLabel} · ${channel} · ${subject}`).slice(0, 500);
 
   const reconcileCrossChannelReplies = async (scopeAdded = false) => {
-    if (inMs <= 0 || (effInbound === priorInbound && !scopeAdded) || (!opportunity && !organization)) return;
-    const scopeThreads = opportunity
-      ? await graph.follow(opportunity, 'outreachThreads').catch(() => [])
-      : await graph.follow(organization, 'outreachThreads').catch(() => []);
+    if (inMs <= 0 || (effInbound === priorInbound && !scopeAdded) || !replyScope) return;
+    const scopeThreads = await graph.follow(replyScope, 'outreachThreads').catch(() => []);
     for (const other of scopeThreads) {
       if (other.ref.id === threadId) continue;
       const op = other.properties;
@@ -5883,7 +5899,7 @@ async function reconcileOutreachThreadInGraph(graph, {
 
   const maybeEmitOutreachMlOutcome = async (prevState, nextState) => {
     if (!context || (nextState !== 'replied' && nextState !== 'closed') || nextState === prevState) return;
-    const oppRef = opportunity || (await graph.follow(threadObjRef, 'opportunity').catch(() => []))[0]?.ref;
+    const oppRef = scopeOpportunity || (await graph.follow(threadObjRef, 'opportunity').catch(() => []))[0]?.ref;
     if (!oppRef) return;
     const oppRow = await graph.read(oppRef).catch(() => null);
     const invocationId = oppRow?.properties?.lastMlComputeInvocationId;
@@ -5960,8 +5976,6 @@ async function reconcileOutreachThreadInGraph(graph, {
     ...(nextFollowUpAt ? { nextFollowUpAt } : {}),
   }));
   // 同一条最新消息可补齐迟到的关联，旧快照和相同时间的其他线索不能改写已有归属。
-  const sameInbound = inMs >= outMs && Date.parse(observedInbound) === inMs;
-  const sameActivity = sameInbound || (outMs > inMs && Date.parse(observedOutbound) === outMs);
   const links = [
     [organization, 'OutreachThreadOrganization', 'organization'],
     [opportunity, 'OutreachThreadOpportunity', 'opportunity'],
@@ -5983,7 +5997,7 @@ async function reconcileOutreachThreadInGraph(graph, {
       if (!existing.length) missing.push({ type, from: threadObjRef, to: target });
     }
     if (missing.length) await linkBatch(graph, missing);
-    if (sameInbound && missing.some(({ to }) => to === (opportunity || organization))) {
+    if (sameInbound && missing.some(({ to }) => to === replyScope)) {
       await reconcileCrossChannelReplies(true);
     }
   }

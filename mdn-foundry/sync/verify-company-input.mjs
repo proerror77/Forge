@@ -4,26 +4,56 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { collectVerifiedInput, withPinnedRelease } from './collector-receipt.mjs';
 import { resolveGatewayOperatorToken } from './foundry-pipeline-trigger.mjs';
-import { verifyCrmSnapshot } from './extract-pipeline-inputs.mjs';
+import { verifyCrmSnapshot, verifyCommSnapshot } from './extract-pipeline-inputs.mjs';
 import { verifyAuxSnapshot } from './extract-aux-pipeline-inputs.mjs';
 import { verifySeoSnapshot } from './extract-seo-geo-inputs.mjs';
 
-export async function verifyCompanyInput([source, flag, ...extra]) {
-  if (!['organizations', 'persons', 'tasks', 'minutes', 'schedules', 'assets', 'crawl', 'funnel'].includes(source) ||
-      (flag !== undefined && flag !== '--publish') || extra.length) throw new Error('参数无效');
-  const homeDir = resolve(process.env.MDN_COMPANY_HOME ?? join(homedir(), '.mdn-company'));
-  const gatewayUrl = 'http://127.0.0.1:4780';
+export async function verifyCompanyInput([source, flag, ...extra], options = {}) {
+  if (!['comm', 'comm_wechat', 'organizations', 'persons', 'tasks', 'minutes', 'schedules', 'assets', 'crawl', 'funnel'].includes(source) ||
+      (flag !== undefined && flag !== '--publish') || extra.length) throw new Error('未知采集类型');
+  const homeDir = resolve(options.homeDir ?? process.env.MDN_COMPANY_HOME ?? join(homedir(), '.mdn-company'));
+  const gatewayUrl = (options.gatewayUrl ?? process.env.MDN_GATEWAY_URL ?? 'http://127.0.0.1:4780').replace(/\/+$/, '');
+  const fetcher = options.fetcher ?? fetch;
   return collectVerifiedInput(homeDir, source, ({ inputPath, release, collectedAt }) =>
     withPinnedRelease(gatewayUrl, release, async () => {
-      const token = source === 'assets' ? null : resolveGatewayOperatorToken({ homeDir });
+      const token = source === 'assets' ? null : (options.token ?? resolveGatewayOperatorToken({ homeDir }));
       if (source !== 'assets' && !token) throw new Error('缺少受权读取身份');
-      if (['organizations', 'persons'].includes(source)) return verifyCrmSnapshot(source, gatewayUrl, token);
-      if (['crawl', 'funnel'].includes(source)) return verifySeoSnapshot(source, { inputPath, gatewayUrl, token });
+      if (source === 'comm') {
+        return verifyCommSnapshot({
+          homeDir,
+          gatewayUrl,
+          token,
+          fetcher,
+          channelScope: 'cloud',
+          overridesPath: options.overridesPath,
+          collectAndIngestFn: options.collectAndIngestFn,
+        });
+      }
+      if (source === 'comm_wechat') {
+        return verifyCommSnapshot({
+          homeDir,
+          gatewayUrl,
+          token,
+          fetcher,
+          channelScope: 'wechat',
+          overridesPath: options.overridesPath,
+          collectAndIngestFn: options.collectAndIngestFn,
+        });
+      }
+      if (['organizations', 'persons'].includes(source)) return verifyCrmSnapshot(source, gatewayUrl, token, fetcher);
+      if (['crawl', 'funnel'].includes(source)) return verifySeoSnapshot(source, { inputPath, gatewayUrl, token, fetcher });
       return verifyAuxSnapshot(source, { homeDir, gatewayUrl, token, now: new Date(collectedAt) });
-    }), { publish: flag === '--publish' });
+    }, fetcher), { publish: flag === '--publish' });
 }
 
 const reasons = new Map([
+  ['未知采集类型', 'UNKNOWN_SOURCE'],
+  ['参数无效', 'UNKNOWN_SOURCE'],
+  ['沟通渠道采集不完整', 'COMM_CHANNEL_INCOMPLETE'],
+  ['微信沟通覆盖不完整', 'WECHAT_COVERAGE_INCOMPLETE'],
+  ['沟通线索身份缺失或重复', 'COMM_ID_INVALID'],
+  ['采集期间本体水位已推进', 'WATERMARK_ADVANCED'],
+  ['采集期间本体水位不可用', 'WATERMARK_UNAVAILABLE'],
   ['实际文件与采集结果或绑定不一致', 'SNAPSHOT_MISMATCH'],
   ['采集期间发布版本读取超时', 'RELEASE_CHECK_TIMEOUT'],
   ['采集期间发布版本读取不可用', 'RELEASE_CHECK_UNAVAILABLE'],

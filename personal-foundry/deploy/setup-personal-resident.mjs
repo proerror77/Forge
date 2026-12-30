@@ -750,7 +750,9 @@ async function main() {
   await copyFile(join(personalFoundryDir, 'sync', 'variflight-client.mjs'), join(runtimeSyncDir, 'variflight-client.mjs'));
   await copyFile(join(personalFoundryDir, 'sync', 'verify-flight-arrivals.mjs'), join(runtimeSyncDir, 'verify-flight-arrivals.mjs'));
   await copyFile(join(personalFoundryDir, 'sync', 'run-life-automation.mjs'), join(runtimeSyncDir, 'run-life-automation.mjs'));
+  await copyFile(join(personalFoundryDir, 'sync', 'collector-receipt.mjs'), join(runtimeSyncDir, 'collector-receipt.mjs'));
   await copyFile(join(personalFoundryDir, 'sync', 'verify-billing-input.mjs'), join(runtimeSyncDir, 'verify-billing-input.mjs'));
+  await chmod(join(runtimeSyncDir, 'collector-receipt.mjs'), 0o600);
   await chmod(join(runtimeSyncDir, 'boundary-filter.mjs'), 0o644);
   await chmod(join(runtimeSyncDir, 'personal-pipeline-ingest.mjs'), 0o644);
   await chmod(join(runtimeSyncDir, 'wechat-fts-fallback.mjs'), 0o644);

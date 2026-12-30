@@ -332,9 +332,16 @@ export async function triggerFoundryPipelines(options = {}) {
 }
 
 // 仅两个自动提取器持有本轮的写入回执。手动入口不会转发复用参数。
-export function triggerAutomaticIntakePipelines(options, write) {
-  return trigger(options, false, { write, name: 'comm-intake-pipeline', alias: 'comm',
-    connection: 'comm-intake-csv', source: 'CommIntakeSource', file: 'comm_intake.csv' });
+export function triggerAutomaticIntakePipelines(options, write, wechatWrite) {
+  const specs = [
+    { write, name: 'comm-intake-pipeline', alias: 'comm',
+      connection: 'comm-intake-csv', source: 'CommIntakeSource', file: 'comm_intake.csv' },
+  ];
+  if (wechatWrite !== undefined) {
+    specs.push({ write: wechatWrite, name: 'comm-intake-wechat-pipeline', alias: 'comm_wechat',
+      connection: 'comm-intake-wechat-csv', source: 'CommIntakeSource', file: 'comm_intake_wechat.csv' });
+  }
+  return trigger(options, false, specs);
 }
 
 export function triggerAutomaticAuxPipelines(options, write) {
@@ -586,6 +593,11 @@ async function trigger({
   const skipped = [];
   const errors = [];
   let succeededCount = 0;
+  const automaticSpecs = new Map(
+    (Array.isArray(automatic) ? automatic : automatic ? [automatic] : [])
+      .filter(spec => spec && typeof spec.name === 'string')
+      .map(spec => [spec.name, spec]),
+  );
 
   for (const name of orderedNames) {
     const pipeline = selectLatestPipeline(listedPipelines, name);
@@ -600,11 +612,12 @@ async function trigger({
     }
 
     const startedAt = Date.now();
-    if (automatic?.name === name) {
+    const autoSpec = automaticSpecs.get(name);
+    if (autoSpec) {
       const attempt = { pipeline: name, pipelineId: pipeline.id };
       try {
         requireReceipt(mode === 'full' && observedAt === undefined && !beforeRun, '自动采集只允许本次全量输入');
-        const entry = await scheduledRun({ spec: automatic, pipeline, list: listResp, gatewayUrl,
+        const entry = await scheduledRun({ spec: autoSpec, pipeline, list: listResp, gatewayUrl,
           token, fetcher, timeoutMs, attempt });
         triggered.push({ ...entry, durationMs: Math.max(0, Date.now() - startedAt) });
         // 保留原始隔离构建回执，不能把部分行成功计入整条管道成功。

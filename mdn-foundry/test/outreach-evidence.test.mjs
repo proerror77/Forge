@@ -262,6 +262,79 @@ test('同一最新入站补齐缺失关联时才重查对应范围，旧线索�
   }
 });
 
+test('首次入站同时给出矛盾的公司和商机时不创建线程或结算邮件', async () => {
+  const [orgX, orgY] = ['x', 'y'].map(id => ({ type: 'Organization', id }));
+  const opportunity = { type: 'Opportunity', id: 'b' };
+  const { context, graph } = makeFakeContext({
+    objects: [owner, orgX, orgY, opportunity].map(ref => ({ ...ref, properties: {} })),
+    links: [{ type: 'OpportunityOrganization', from: opportunity, to: orgY }],
+  });
+  const upsert = fields => handlers.get('UpsertOutreachThread')({ ...outbound, ownerPerson: owner, opportunity, ...fields }, context);
+  const mail = await upsert({ organization: orgY });
+  await assert.rejects(upsert({ organization: orgX, channel: 'feishu_im', direction: 'inbound', lastOutboundAt: undefined, occurredAt: newer }));
+  assert.deepEqual((await graph.queryAll({ type: 'OutreachThread' })).map(row => row.ref), [mail]);
+  assert.equal((await graph.read(mail)).properties.replyState, 'awaiting_reply');
+});
+
+for (const sameInbound of [true, false]) {
+  test(`${sameInbound ? '等时补商机' : '新入站补商机'}时拒绝跨公司归属，只结算本公司商机`, async () => {
+    const [orgX, orgY] = ['x', 'y'].map(id => ({ type: 'Organization', id }));
+    const [oppA, oppB] = ['a', 'b'].map(id => ({ type: 'Opportunity', id }));
+    const { context, graph } = makeFakeContext({
+      objects: [owner, orgX, orgY, oppA, oppB].map(ref => ({ ...ref, properties: {} })),
+      links: [
+        { type: 'OpportunityOrganization', from: oppA, to: orgX },
+        { type: 'OpportunityOrganization', from: oppB, to: orgY },
+      ],
+    });
+    const upsert = fields => handlers.get('UpsertOutreachThread')({ ...outbound, ownerPerson: owner, ...fields }, context);
+    const incoming = { channel: 'feishu_im', direction: 'inbound', lastOutboundAt: undefined, occurredAt: newer };
+    const im = await upsert({ ...(sameInbound ? incoming : { channel: incoming.channel }), organization: orgX });
+    const mailA = await upsert({ threadRef: 'mail-a', organization: orgX, opportunity: oppA });
+    const mailB = await upsert({ threadRef: 'mail-b', organization: orgY, opportunity: oppB });
+    const before = await graph.read(im);
+    const other = await graph.read(mailB);
+    for (const fields of [{ opportunity: oppB }, { organization: orgX, opportunity: oppB }]) {
+      await upsert({ ...incoming, ...fields });
+      assert.deepEqual(await graph.read(mailB), other);
+      assert.deepEqual(await graph.read(im), before);
+      assert.deepEqual(await graph.follow(im, 'opportunity'), []);
+      assert.equal((await graph.read(mailA)).properties.replyState, 'awaiting_reply');
+    }
+    await upsert({ ...incoming, opportunity: oppA });
+    assert.deepEqual((await graph.follow(im, 'opportunity')).map(row => row.ref), [oppA]);
+    assert.deepEqual((await graph.follow(im, 'organization')).map(row => row.ref), [orgX]);
+    assert.equal((await graph.read(mailA)).properties.replyState, 'replied');
+    assert.deepEqual(await graph.read(mailB), other);
+  });
+
+  test(`${sameInbound ? '等时补公司' : '新入站只提供公司'}时沿用线程已有商机，不关闭同公司其他商机的邮件`, async () => {
+    const organization = { type: 'Organization', id: 'x' };
+    const unrelated = { type: 'Organization', id: 'y' };
+    const [oppA, oppB] = ['a', 'b'].map(id => ({ type: 'Opportunity', id }));
+    const { context, graph } = makeFakeContext({
+      objects: [owner, organization, unrelated, oppA, oppB].map(ref => ({ ...ref, properties: {} })),
+      links: [oppA, oppB].map(from => ({ type: 'OpportunityOrganization', from, to: organization })),
+    });
+    const upsert = fields => handlers.get('UpsertOutreachThread')({ ...outbound, ownerPerson: owner, ...fields }, context);
+    const mailA = await upsert({ threadRef: 'mail-a', organization, opportunity: oppA });
+    const mailB = await upsert({ threadRef: 'mail-b', organization, opportunity: oppB });
+    const mailY = await upsert({ threadRef: 'mail-y', organization: unrelated });
+    const before = await graph.read(mailB);
+    const incoming = { channel: 'feishu_im', direction: 'inbound', lastOutboundAt: undefined, occurredAt: newer };
+    const im = await upsert({ ...(sameInbound ? incoming : { channel: incoming.channel }), opportunity: oppA });
+    await upsert({ ...incoming, organization: unrelated });
+    assert.deepEqual(await graph.follow(im, 'organization'), []);
+    assert.equal((await graph.read(mailY)).properties.replyState, 'awaiting_reply');
+    assert.equal((await graph.read(mailA)).properties.replyState, sameInbound ? 'replied' : 'awaiting_reply');
+    await upsert({ ...incoming, organization });
+    assert.deepEqual(await graph.read(mailB), before);
+    assert.equal((await graph.read(mailA)).properties.replyState, 'replied');
+    assert.deepEqual((await graph.follow(im, 'opportunity')).map(row => row.ref), [oppA]);
+    assert.deepEqual((await graph.follow(im, 'organization')).map(row => row.ref), [organization]);
+  });
+}
+
 test('等时补录先核对整组归属，任何冲突都不能补入其他商机或把其邮件判为已回复', async () => {
   const [orgA, orgB] = ['a', 'b'].map(id => ({ type: 'Organization', id }));
   const [oppA, oppB] = ['a', 'b'].map(id => ({ type: 'Opportunity', id }));

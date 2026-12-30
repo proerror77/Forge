@@ -8,7 +8,13 @@ import { fileURLToPath } from 'node:url';
 import { checkPinnedRelease } from './collector-receipt.mjs';
 import { companyFailureCode, verifyCompanyInput } from './verify-company-input.mjs';
 
-const sources = { schedules: 'schedule-events', minutes: 'meeting-minutes' };
+export const AUX_RECEIPT_SOURCES = Object.freeze({
+  schedules: ['schedule-events-pipeline', 'schedule-events-csv', 'schedule_events.csv'],
+  minutes: ['meeting-minutes-pipeline', 'meeting-minutes-csv', 'meeting_minutes.csv'],
+  organizations: ['crm-organizations-pipeline', 'crm-org-csv', 'crm_organizations.csv'],
+  persons: ['crm-persons-pipeline', 'crm-person-csv', 'crm_persons.csv'],
+  assets: ['sales-assets-pipeline', 'sales-assets-csv', 'sales_assets.csv'],
+});
 const gateway = 'http://127.0.0.1:4780';
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const digest = /^[0-9a-f]{64}$/;
@@ -41,8 +47,8 @@ function currentRelease(home, source) {
       resolve(process.env.MDN_PIPELINE_INPUT_DIR || inputDir) !== inputDir ||
       (process.env.MDN_GATEWAY_URL || gateway).replace(/\/+$/, '') !== gateway) throw new Error('采集输入绑定不符');
   const { owner, actor, ontology, release, bindings } = JSON.parse(readFileSync(manifest, 'utf8'));
-  const base = sources[source], pipeline = base + '-pipeline', connection = base + '-csv';
-  const inputPath = join(inputDir, base.replace('-', '_') + '.csv');
+  const [pipeline, connection, file] = AUX_RECEIPT_SOURCES[source];
+  const inputPath = join(inputDir, file);
   const matches = bindings.filter(b => b.pipeline === pipeline);
   if (matches.length !== 1) throw new Error('采集绑定缺失或重复');
   const { pipelineId, scheduleId, definitionDigest, connectionId } = matches[0];
@@ -85,11 +91,11 @@ function currentRelease(home, source) {
   return null;
 }
 
-export async function verifyAuxReceipts() {
+export async function verifyAuxReceipts(requestedSources = Object.keys(AUX_RECEIPT_SOURCES)) {
   const home = resolve(process.env.MDN_COMPANY_HOME ?? join(homedir(), '.mdn-company'));
   const result = {};
   let pinned;
-  for (const source of Object.keys(sources)) {
+  for (const source of requestedSources) {
     try {
       let release = currentRelease(home, source);
       if (release && pinned !== release) {

@@ -33,7 +33,9 @@
         "BuyerIntentCluster",
         "GeoCitationRun",
         "DistributionAsset",
-        "GrowthHypothesis"
+        "GrowthHypothesis",
+        "CommercialDecisionRecord",
+        "CommercialDecisionObservation"
       ],
       "exposedQueries": [
         "GetExecutiveOverview",
@@ -61,6 +63,10 @@
         "ListDistributionAssets",
         "ListGrowthHypotheses",
         "CheckGrowthMachineryCompliance"
+      ],
+      "optionalExposedQueries": [
+        "SummarizePipelineByStageSql",
+        "SummarizeOutreachCadenceSql"
       ],
       "restrictedQueries": [
         "GetExecutiveOverviewIncludingRestricted"
@@ -201,6 +207,10 @@
         "MatchActiveEventsAndCommitments",
         "AnalyzeEventContextAndImpact",
         "AnalyzeStaleBacklog"
+      ],
+      "optionalExposedQueries": [
+        "SummarizeOpenTasksByPrioritySql",
+        "SummarizeMattersByKindSql"
       ],
       "restrictedQueries": [],
       "exposedActions": [
