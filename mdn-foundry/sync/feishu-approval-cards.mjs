@@ -1076,18 +1076,28 @@ export async function retireStaleCards(activeReviews, state, dryRun, { patchCard
   return { retired, skipped, errors };
 }
 
-async function runPush(dryRun = false) {
-  const res = await fetch(`${GATEWAY}/api/crm/dashboard`, {
+async function loadPendingReviews() {
+  const res = await fetch(`${GATEWAY}/api/crm/dashboard?view=pendingReviews`, {
     headers: loadCrmAuthHeaders({ includeReviewer: true }),
     signal: AbortSignal.timeout(45_000),
   });
   if (!res.ok) throw new Error(`dashboard HTTP ${res.status}`);
   const dash = await res.json();
-  const reviews = await enrichReviewsContext(dash.pendingReviews ?? []);
+  // 旧网关会返回完整看板。未核验的空队列不能作为撤下现有卡片的依据。
+  if (dash?.status !== 'ok' || dash.reviewerAuthenticated !== true ||
+      !Array.isArray(dash.pendingReviews) || !Array.isArray(dash.unavailableReviewIds)) {
+    throw new Error('Invalid approval review response');
+  }
+  return dash;
+}
+
+async function runPush(dryRun = false) {
+  const dash = await loadPendingReviews();
+  const reviews = await enrichReviewsContext(dash.pendingReviews);
   const state = loadState();
-  const result = await pushScenarioCards(reviews, state, dryRun);
-  for (const id of dash.unavailableReviewIds ?? []) result.errors.push({ id, reason: 'inspection_unavailable' });
-  const stale = !(dash.unavailableReviewIds?.length)
+  const result = await pushScenarioCards(reviews, state, dryRun, { unavailableReviewIds: dash.unavailableReviewIds });
+  for (const id of dash.unavailableReviewIds) result.errors.push({ id, reason: 'inspection_unavailable' });
+  const stale = !dash.unavailableReviewIds.length
     ? await retireStaleCards(reviews, state, dryRun)
     : { retired: [], skipped: [{ reason: 'unavailable_reviews_present' }], errors: [] };
   const decisions = await pushEligibleDecisions(state, dryRun);
@@ -1098,13 +1108,8 @@ async function runPush(dryRun = false) {
 }
 
 async function runRefreshPending(dryRun = false) {
-  const res = await fetch(`${GATEWAY}/api/crm/dashboard`, {
-    headers: loadCrmAuthHeaders({ includeReviewer: true }),
-    signal: AbortSignal.timeout(45_000),
-  });
-  if (!res.ok) throw new Error(`dashboard HTTP ${res.status}`);
-  const dash = await res.json();
-  const reviews = await enrichReviewsContext(dash.pendingReviews ?? []);
+  const dash = await loadPendingReviews();
+  const reviews = await enrichReviewsContext(dash.pendingReviews);
   const state = loadState();
   const patched = [], skipped = [], errors = [];
   for (const rv of reviews) {
@@ -1151,7 +1156,9 @@ async function sendApprovalCard(card) {
   return stdout;
 }
 
-export async function pushScenarioCards(reviews, state, dryRun, { send = sendApprovalCard, persist = saveState } = {}) {
+export async function pushScenarioCards(reviews, state, dryRun, {
+  send = sendApprovalCard, persist = saveState, unavailableReviewIds = [], execFileImpl = execFileAsync,
+} = {}) {
   const sent = [], skipped = [], errors = [];
   for (const rv of reviews) {
     const key = `${rv.id}:rev${rv.revision}`;
@@ -1175,14 +1182,14 @@ export async function pushScenarioCards(reviews, state, dryRun, { send = sendApp
       if (sessionKey) {
         for (const [prevKey, prev] of Object.entries(state.pushed || {})) {
           if (prevKey === key || !prev?.messageId || prev.retiredAt || prev.resolvedAt) continue;
-          if (prev.sessionKey !== sessionKey) continue;
+          if (prev.sessionKey !== sessionKey || unavailableReviewIds.includes(prev.scenarioId)) continue;
           const prevTitle = cleanDisplayText(prev.title || card.header.title.content, 40);
           const supersededCard = buildRetiredCard20({
             title: prevTitle,
             subtitle: `已合并到最新分诊卡片 · #${String(prev.scenarioId || '').slice(0, 8)}`,
             reason: '同一会话已有更新的分诊卡片，本条旧卡片已自动作废，请直接查看最新那张。',
           });
-          await execFileAsync(
+          await execFileImpl(
             'lark-cli',
             ['im', 'messages', 'patch', '--as', 'bot', '--params', JSON.stringify({ message_id: prev.messageId }), '--data', JSON.stringify({ content: JSON.stringify(supersededCard) }), '--format', 'json'],
             { timeout: 20_000 },

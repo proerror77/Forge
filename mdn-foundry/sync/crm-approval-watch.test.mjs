@@ -89,6 +89,24 @@ test('单条卡片超时不影响后续发送，缺回执保留人工核验，�
   assert.deepEqual(next.errors, first.errors);
 });
 
+test('同会话发新卡时不撤下本轮无法核验的提案', async () => {
+  const state = { pushed: {} };
+  for (const id of ['missing', 'old']) {
+    state.pushed[id + ':rev1'] = { scenarioId: id, messageId: 'om_' + id, sessionKey: 'intake:feishu:test' };
+  }
+  const patches = [];
+  const result = await pushScenarioCards([{ id: 'next', revision: 1, name: '新提案', objects: [
+    { type: 'CommunicationIntake', id: 'ci', properties: { channel: 'feishu', peerFingerprint: 'test' } },
+  ] }], state, false, {
+    unavailableReviewIds: ['missing'], persist: () => {},
+    send: async () => '{"ok":true,"data":{"message_id":"om_new"}}',
+    execFileImpl: async (_, args) => patches.push(JSON.parse(args[args.indexOf('--params') + 1]).message_id),
+  });
+  assert.deepEqual(patches, ['om_old']);
+  assert.equal(state.pushed['missing:rev1'].retiredAt, undefined);
+  assert.equal(result.sent[0].messageId, 'om_new');
+});
+
 test('internal approval pins only the reviewed WorkItem and cannot include a dispatch', async () => {
   const review = { id: 'test', name: '内部', snapshot: 'snapshot', revision: 6, objects: [
     {type:'WorkItem', id:'wi-crm-acceptance-example', properties:{sourceSystem:'internal_test',sourceId:'test',status:'done'}},

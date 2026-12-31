@@ -476,26 +476,26 @@ export function mountCrmConsoleRoutes(app, { homeDir, port, tokensDoc, express, 
     return null;
   }
 
-  // 值班快照必须与操作员本次可见、仍待跟进的线程求交，不能只看第一页。
-  async function outreachThreads(token) {
-    const threads = new Map();
+  // 值班线程与卡片的已拒绝名单都必须读完所有可见页。
+  async function allDashboardItems(token, query) {
+    const items = new Map();
     const cursors = new Set();
     let cursor;
     do {
-      const page = await gw('/ontology/query', { query: {
-        type: 'OutreachThread', limit: 100, cursor,
-        select: ['channel', 'peerLabel', 'subject', 'replyState', 'direction', 'lastOutboundAt', 'lastInboundAt',
-          'followUpAttemptCount', 'nextFollowUpAt'],
-      } }, token);
-      if (!Array.isArray(page?.items)) throw new Error('Invalid outreach response');
-      for (const thread of page.items) threads.set(thread.ref.id, thread);
+      const page = await gw('/ontology/query', { query: { ...query, limit: 100, cursor } }, token);
+      if (!Array.isArray(page?.items)) throw new Error('Invalid dashboard response');
+      for (const item of page.items) {
+        const id = item?.ref?.id ?? item?.properties?.id;
+        if (typeof id !== 'string' || !id) throw new Error('Missing dashboard object ID');
+        items.set(id, item);
+      }
       cursor = page.nextCursor ?? page.cursor;
       if (cursor == null) break;
       if (typeof cursor !== 'string' || !cursor || cursors.has(cursor) || cursors.size >= 99)
-        throw new Error('Invalid outreach cursor');
+        throw new Error('Invalid dashboard cursor');
       cursors.add(cursor);
     } while (cursor);
-    return { items: [...threads.values()] };
+    return { items: [...items.values()] };
   }
 
   function approvalWatch(activeThreads) {
@@ -526,8 +526,13 @@ export function mountCrmConsoleRoutes(app, { homeDir, port, tokensDoc, express, 
     if (!verifiedOpToken) return;
     const reviewerAuth = extractVerifiedOptionalReviewer(req, res);
     if (!reviewerAuth.ok) return;
+    const reviewsOnly = req.query.view === 'pendingReviews';
+    if (reviewsOnly && !reviewerAuth.token) {
+      return res.status(403).json({ error: 'Forbidden: distinct reviewer credential required' });
+    }
 
     try {
+      const rejected = { type: 'OntologyScenario', where: { reviewStatus: 'rejected' } };
       const [
         pendingScenarios,
         rejectedScenariosRes,
@@ -544,22 +549,25 @@ export function mountCrmConsoleRoutes(app, { homeDir, port, tokensDoc, express, 
         reviewerAuth.token
           ? pendingScenariosFor(reviewerAuth.token)
           : Promise.resolve({ items: [] }),
-        reviewerAuth.token
-          ? gw('/ontology/query', { query: { type: 'OntologyScenario', where: { reviewStatus: 'rejected' } } }, verifiedOpToken).catch(() => ({ items: [] }))
+        reviewsOnly ? allDashboardItems(verifiedOpToken, rejected) : reviewerAuth.token
+          ? gw('/ontology/query', { query: rejected }, verifiedOpToken).catch(() => ({ items: [] }))
           : Promise.resolve({ items: [] }),
-        gw('/ontology/query', { query: { type: 'Organization' } }, verifiedOpToken),
-        gw('/ontology/query', { query: { type: 'Opportunity' } }, verifiedOpToken),
-        outreachThreads(verifiedOpToken),
-        gw('/ontology/query', { query: { type: 'Decision', where: { status: 'pending' } } }, verifiedOpToken),
-        gw('/ontology/query', { query: { type: 'ExternalDispatch' } }, verifiedOpToken),
-        gw('/ontology/query', { query: { type: 'SalesCollateralRequest' } }, verifiedOpToken),
-        gw('/ontology/services/rules', {}, verifiedOpToken),
-        gw('/ontology/services/machinery_reviews', {}, verifiedOpToken),
-        gw('/ontology/services/process_notifications', { unread: true, limit: 30 }, verifiedOpToken),
+        ...(reviewsOnly ? [] : [
+          gw('/ontology/query', { query: { type: 'Organization' } }, verifiedOpToken),
+          gw('/ontology/query', { query: { type: 'Opportunity' } }, verifiedOpToken),
+          allDashboardItems(verifiedOpToken, {
+            type: 'OutreachThread',
+            select: ['channel', 'peerLabel', 'subject', 'replyState', 'direction', 'lastOutboundAt', 'lastInboundAt',
+              'followUpAttemptCount', 'nextFollowUpAt'],
+          }),
+          gw('/ontology/query', { query: { type: 'Decision', where: { status: 'pending' } } }, verifiedOpToken),
+          gw('/ontology/query', { query: { type: 'ExternalDispatch' } }, verifiedOpToken),
+          gw('/ontology/query', { query: { type: 'SalesCollateralRequest' } }, verifiedOpToken),
+          gw('/ontology/services/rules', {}, verifiedOpToken),
+          gw('/ontology/services/machinery_reviews', {}, verifiedOpToken),
+          gw('/ontology/services/process_notifications', { unread: true, limit: 30 }, verifiedOpToken),
+        ]),
       ]);
-
-      const vault = loadVault(vaultPath);
-      const orgsById = new Map((orgsRes.items ?? []).map(o => [o.ref.id, o]));
 
       // Enrich pending Scenarios ONLY when caller explicitly supplied a verified reviewer credential
       const rejectedScenarioIds = new Set(
@@ -623,6 +631,11 @@ export function mountCrmConsoleRoutes(app, { homeDir, port, tokensDoc, express, 
         }
       }
 
+      if (reviewsOnly) {
+        return res.json({ status: 'ok', reviewerAuthenticated: true, pendingReviews: enrichedReviews, unavailableReviewIds });
+      }
+      const vault = loadVault(vaultPath);
+      const orgsById = new Map((orgsRes.items ?? []).map(o => [o.ref.id, o]));
       const activeOpps = (oppsRes.items ?? [])
         .filter(o => !['won', 'lost', 'archived'].includes(o.properties.stage))
         .map(o => ({
