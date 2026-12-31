@@ -72,16 +72,35 @@ test('通信上下文仅一次批量取活跃商机组织，保留清单投影�
     row('Organization', 'internal', { name: '内部组织', orgRole: 'internal' }),
     row('Organization', 'client', { name: '客户', orgRole: 'client', aliases: Array(10).fill('别名') }),
   ];
+  const matchedOpp = row('Opportunity', 'closed', {});
   function setup() {
     const run = fixture();
     const follow = run.objects.follow;
+    const batch = run.objects.followBatch;
+    run.matches = [];
+    run.objects.followBatch = async (refs, link, type, view, options) => {
+      if (type !== 'CommunicationIntake') return batch(refs, link, type, view, options);
+      assert.deepEqual(refs, [intake.ref]);
+      assert.equal(view, type);
+      assert.deepEqual(options.targetFields, ['name']);
+      run.matches.push(link);
+      const target = link === 'matchedOrganization' ? row('Organization', 'internal', { name: '内部组织' }) : matchedOpp;
+      return { bySource: new Map([[intake.ref.id, [target]]]), truncated: false };
+    };
     run.objects.read = async () => intake;
     run.objects.follow = (ref, link) => {
-      if (link === 'matchedOrganization') return [orgs[0]];
+      if (link === 'matchedOrganization') {
+        assert.ok(!run.objects.supportsFollowBatchTargetFields, '不能补读完整组织');
+        return [orgs[0]];
+      }
       if (link === 'escalatedDecision') return [];
       return follow(ref, link);
     };
     run.objects.queryAll = async ({ type, from, select }) => {
+      if (from?.link === 'matchedOpportunity') {
+        assert.ok(!run.objects.supportsFollowBatchTargetFields, '不能补读被隐藏的商机名称');
+        return [matchedOpp];
+      }
       if (from) return [];
       if (type === 'Opportunity') return all;
       assert.equal(type, 'Organization');
@@ -102,13 +121,22 @@ test('通信上下文仅一次批量取活跃商机组织，保留清单投影�
   const result = await context({ intake: intake.ref }, current);
   assert.deepEqual(result, expected);
   assert.deepEqual(current.singles, []);
+  assert.deepEqual(current.matches, ['matchedOrganization', 'matchedOpportunity']);
   assert.deepEqual(current.batches, [opportunities.map(opp => opp.ref)]);
   assert.deepEqual(current.selected, ['name', 'orgRole', 'customerStatus', 'aliases']);
   assert.equal(result.intake.matchedOrganizationId, 'internal');
+  assert.equal(result.intake.matchedOpportunityId, 'closed');
+  assert.equal(result.intake.matchedOpportunityName, null);
   assert.deepEqual(result.organizations.map(org => org.id), ['client']);
   assert.equal(result.organizations[0].aliases.length, 8);
   assert.equal(result.organizations[0].customerStatus, null);
   assert.equal(result.activeOpportunities.find(opp => opp.id === '1').organizationName, null);
+
+  const incomplete = setup();
+  const batch = incomplete.objects.followBatch;
+  incomplete.objects.followBatch = (refs, link, ...args) => link === 'matchedOpportunity'
+    ? { bySource: new Map(), truncated: true } : batch(refs, link, ...args);
+  await assert.rejects(context({ intake: intake.ref }, incomplete), /不完整/);
 });
 
 test('过滤后才扩展关联，兼容没有 followBatch 的环境，空集不查询', async () => {
@@ -414,9 +442,16 @@ test('917 条证据和 76 个商机按来源 ID 做两次批量关联，保留�
     organization: id => id === 'o1' ? [row('Organization', 'partner', { name: '合作伙伴', orgRole: 'partner' })] : [],
   };
   const calls = [];
+  const selections = {};
+  const full = ({ type }) => type === 'Opportunity' ? opps : evidence;
   const objects = {
     supportsFollowBatchTargetFields: true,
-    async queryAll({ type }) { return type === 'Opportunity' ? opps : evidence; },
+    async queryAll({ type, select }) {
+      selections[type] = select;
+      return full({ type }).map(item => ({
+        ...item, properties: Object.fromEntries(select.map(key => [key, item.properties[key] ?? null])),
+      }));
+    },
     async followBatch(refs, link, type, view, { targetFields }) {
       assert.equal(type, view);
       calls.push([link, refs.length, targetFields]);
@@ -424,13 +459,17 @@ test('917 条证据和 76 个商机按来源 ID 做两次批量关联，保留�
     },
   };
   const actual = await hygiene({ asOfIso }, { objects });
+  assert.deepEqual(selections, {
+    Opportunity: ['name', 'stage', 'updatedAt', 'recordedAt', 'occurredAt', 'pipelineTrack', 'opportunityType'],
+    Evidence: ['occurredAt', 'recordedAt'],
+  });
   assert.deepEqual(calls, [['opportunity', 917, ['id']], ['organization', 76, ['name', 'orgRole']]]);
   assert.equal(actual.stagnantCount, 75);
   assert.equal(actual.stagnantOpportunities.length, 20);
   assert.ok(!actual.stagnantOpportunities.some(item => item.id === 'o0'));
   assert.deepEqual(actual.partnerReferralUpdates.map(item => item.id), ['o1']);
   let singles = 0;
-  const legacy = { queryAll: objects.queryAll, async follow(ref, link) { singles++; return links[link](ref.id); } };
+  const legacy = { queryAll: full, async follow(ref, link) { singles++; return links[link](ref.id); } };
   assert.deepEqual(await hygiene({ asOfIso }, { objects: legacy }), actual);
   assert.equal(singles, 993);
 });

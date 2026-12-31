@@ -3843,9 +3843,13 @@ async function listPendingCommunicationIntakes({ triageState, channel } = {}, { 
 async function getCommunicationIntakeContext({ intake }, { objects }) {
   const row = await objects.read(intake);
   const p = row.properties;
+  // 直接匹配可能指向内部组织或已结案商机，仍按原关联权限取名，不能用下方筛选后的清单替代。
+  const projectMatches = objects.supportsFollowBatchTargetFields === true && typeof objects.followBatch === 'function';
+  const matchedName = async (link, type) =>
+    (await followStoredField(objects, [row], link, type, 'name')).get(row.ref.id);
   const [[org], [opp], [ev], [dec], allOrgs, allOpps] = await allOrSerial([
-    () => objects.follow(intake, 'matchedOrganization'),
-    () => objects.queryAll({
+    () => projectMatches ? matchedName('matchedOrganization', 'Organization') : objects.follow(intake, 'matchedOrganization'),
+    () => projectMatches ? matchedName('matchedOpportunity', 'Opportunity') : objects.queryAll({
       type: 'Opportunity',
       from: { object: intake, link: 'matchedOpportunity' },
       select: ['id', 'name'],
@@ -7429,8 +7433,11 @@ async function analyzeCrmPipelineHygiene({
 } = {}, { objects }) {
   const nowMs = asOfIso && Number.isFinite(Date.parse(asOfIso)) ? Date.parse(asOfIso) : Date.now();
   const [opps, allEvs] = await allOrSerial([
-    () => objects.queryAll({ type: 'Opportunity' }),
-    () => objects.queryAll({ type: 'Evidence' }),
+    () => objects.queryAll({
+      type: 'Opportunity',
+      select: ['name', 'stage', 'updatedAt', 'recordedAt', 'occurredAt', 'pipelineTrack', 'opportunityType'],
+    }),
+    () => objects.queryAll({ type: 'Evidence', select: ['occurredAt', 'recordedAt'] }),
   ]);
 
   const [opportunitiesByEvidence, organizationsByOpp] = await allOrSerial([
