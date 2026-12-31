@@ -18,7 +18,7 @@ import { pathToFileURL } from 'node:url';
 import {
   SEO_GEO_EVALUATION_SUITE_SPEC,
   ensureSeoGeoEvaluationSuite,
-} from '../deploy/activate-v080-seo-geo.mjs';
+} from './seo-geo-eval-suite.mjs';
 
 const COMPANY_HOME = process.env.MDN_COMPANY_HOME || join(homedir(), '.mdn-company');
 const PERSONAL_HOME = process.env.MDN_PERSONAL_HOME || join(homedir(), '.mdn-personal');
