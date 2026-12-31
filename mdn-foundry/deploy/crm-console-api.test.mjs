@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { fileURLToPath } from 'node:url';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import { runInNewContext } from 'node:vm';
@@ -677,6 +680,62 @@ test('审批台读取后续页，按提议去重，仅双身份展示审批值�
   assert.deepEqual(data.pendingReviews.map(x => x.id), ['one', 'two']);
   assert.equal(data.approvalWatch.items.length, 1);
   assert.equal(data.approvalWatch.items[0].privateData, undefined);
+});
+
+test('待审视图须双身份，只读取审批数据，分页、去重和不可核验标记与看板一致', async t => {
+  const h = await startCrmTestServer({ pageResponse: page => page === 1
+    ? { items: [{ id: 'one' }], nextPage: 2 } : { items: [{ id: 'one' }, { id: 'missing' }] },
+    unavailableId: 'missing' });
+  t.after(() => h.close());
+  const url = h.baseUrl + '/api/crm/dashboard?view=pendingReviews';
+  const operator = { Authorization: 'Bearer ' + OP_TOKEN };
+  const headers = { ...operator, 'X-Reviewer-Authorization': 'Bearer ' + REV_TOKEN };
+  assert.equal((await fetch(url)).status, 401);
+  assert.equal((await fetch(url, { headers: operator })).status, 403);
+  assert.equal((await fetch(url, { headers: { ...operator, 'X-Reviewer-Authorization': operator.Authorization } })).status, 403);
+  assert.equal(h.gatewayCalls.length, 0);
+  const result = await (await fetch(url, { headers })).json();
+  assert.deepEqual(h.gatewayCalls.map(c => [c.body?.query?.type ?? c.path.split('/').at(-1), c.authHeader]), [
+    ['pending_scenario_reviews', 'Bearer ' + REV_TOKEN], ['OntologyScenario', 'Bearer ' + OP_TOKEN],
+    ['pending_scenario_reviews', 'Bearer ' + REV_TOKEN],
+    ['inspect_scenario_review', 'Bearer ' + REV_TOKEN], ['inspect_scenario_review', 'Bearer ' + REV_TOKEN],
+  ]);
+  const full = await (await fetch(h.baseUrl + '/api/crm/dashboard', { headers })).json();
+  assert.deepEqual(result, { status: 'ok', reviewerAuthenticated: true,
+    pendingReviews: full.pendingReviews, unavailableReviewIds: ['missing'] });
+  assert.deepEqual(result.pendingReviews.map(r => r.id), ['one']);
+});
+
+test('卡片刷新绕过故障的组织查询，仍排除已拒绝提案', async t => {
+  const h = await startCrmTestServer({ gatewayResponse: (path, body) => {
+    if (body.query?.type === 'Organization') throw new Error('组织查询不可用');
+    if (body.query?.type === 'OntologyScenario') return body.query.cursor === 'second'
+      ? { items: [{ ref: { id: 'rejected' } }] } : { items: [], nextCursor: 'second' };
+    if (path.endsWith('/pending_scenario_reviews')) return { items: [{ id: 'rejected' }] };
+    return { items: [] };
+  } });
+  t.after(() => h.close());
+  const script = fileURLToPath(new URL('../sync/feishu-approval-cards.mjs', import.meta.url));
+  const { stdout } = await promisify(execFile)(process.execPath, [script, '--refresh-pending', '--dry-run'], {
+    env: { MDN_COMPANY_HOME: h.homeDir, MDN_GATEWAY_URL: h.baseUrl,
+      MDN_COMPANY_OPERATOR_TOKEN: OP_TOKEN, MDN_COMPANY_REVIEWER_TOKEN: REV_TOKEN },
+  });
+  assert.equal(JSON.parse(stdout).status, 'ok');
+  assert.equal(h.gatewayCalls.length, 3);
+  assert.equal(h.gatewayCalls.at(-1).body.query.cursor, 'second');
+});
+
+test('拒绝记录后页缺失时不把队列当作空，默认看板仍可用', async t => {
+  const h = await startCrmTestServer({ gatewayResponse: (path, body) => {
+    if (body.query?.type === 'OntologyScenario') return body.query.cursor
+      ? {} : { items: [], cursor: 'second' };
+    return { items: [] };
+  } });
+  t.after(() => h.close());
+  const headers = { Authorization: 'Bearer ' + OP_TOKEN, 'X-Reviewer-Authorization': 'Bearer ' + REV_TOKEN };
+  const url = h.baseUrl + '/api/crm/dashboard';
+  assert.equal((await fetch(url + '?view=pendingReviews', { headers })).status, 500);
+  assert.equal((await fetch(url, { headers })).status, 200);
 });
 
 test('分页游标异常不伪装成零个待审批', async t => {
