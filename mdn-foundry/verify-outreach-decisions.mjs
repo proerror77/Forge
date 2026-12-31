@@ -28,7 +28,7 @@ const { DecisionLoopEngine } = await fromEngine('runtime/decision-loop');
 const installed = JSON.parse(await readFile(MDN_COMPANY_DEFINITION, 'utf8'));
 const base = new Ontology(installed.document);
 assert.equal(base.document.id, 'MDNCompany');
-assert.ok(['0.10.8', '0.10.9'].includes(base.document.version));
+assert.ok(['0.10.8', '0.10.9', '0.10.10'].includes(base.document.version));
 assert.equal(base.digest, installed.digest);
 // 各自从同一份合成场景出发，每次只更正一处，防止上个案例的失效掩盖下个案例。
 const staleSources = ['CommunicationIntake', 'ExternalDispatch', 'CommercialDecisionObservation'];

@@ -2,7 +2,7 @@
   "schemaVersion": "2.0.0",
   "ontology": {
     "id": "MDNCompany",
-    "version": "0.10.9",
+    "version": "0.10.10",
     "supportedVersions": [
       "0.1.0",
       "0.2.0",
@@ -32,10 +32,11 @@
       "0.10.6",
       "0.10.7",
       "0.10.8",
-      "0.10.9"
+      "0.10.9",
+      "0.10.10"
     ],
-    "alignedOntologyCommit": "dcd0608a1400b4f6d7329964b8896ccf504b95d1",
-    "definitionDigest": "16c72efe12cba8d5a89981ba336ef0ccc615520465462aacccc3af2b23ebe944",
+    "alignedOntologyCommit": "fd7743c65fd81488a105a82e489673ef54abb83f",
+    "definitionDigest": "6ebc95f8551bc973603c41a510b0fbcf484e1fe0fe91c6f42b7ef8d2ec51ccdc",
     "foundryEngineVersion": "0.20.2",
     "foundrySourceCommit": "e9e85f34198911af3af308d60a0050d0a7a40c04"
   },
