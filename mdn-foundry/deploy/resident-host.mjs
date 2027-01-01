@@ -3567,7 +3567,14 @@ async function main() {
   const express = expressModule.default;
   const config = readConfig();
   const tokensDoc = JSON.parse(await readFile(paths.tokensFile, 'utf8'));
-  const verifyToken = createTokenVerifier(tokensDoc);
+  let verifyToken = createTokenVerifier(tokensDoc);
+  let sessions;
+  if (process.env.FOUNDRY_AIFDE_URL?.replace(/\/$/, '') === 'http://127.0.0.1:8787') {
+    const { assertResident, loadBinding, sessionHost } = await import(join(homedir(), '.local/share/mdn-agents-local/bin/workbench-sessions.mjs'));
+    assertResident('MDNCompany', paths);
+    sessions = sessionHost(loadBinding('MDNCompany'), tokensDoc.tokens.operator);
+    verifyToken = sessions.verify(verifyToken);
+  }
 
   const { db } = openInstallation(installation, openOpts);
   configureResidentPrimaryPool(db, mode);
@@ -3586,6 +3593,7 @@ async function main() {
     configuredDataConnectionOptions,
     workflowLlmDriver: typeof installation.driver === 'function' ? installation.driver() : null,
   });
+  if (sessions) hostAppOptions.aiFde = { ...hostAppOptions.aiFde, env: sessions.env };
   const gateway = createHostApp(config, db, capabilities, ontologyId, verifyToken, undefined, hostAppOptions);
   const startupExtraParity = await verifyInstallationWithExtras({
     installation,
@@ -3603,6 +3611,7 @@ async function main() {
   const dbReader = createDbPolicyReader(db, gateway.metadata, ontologyId);
 
   const outerApp = express();
+  sessions?.install(outerApp);
   outerApp.disable('x-powered-by');
   // Loopback-only read-only preview for P2 generated tailored Pitch Decks & sales visual assets
   outerApp.use('/generated-decks', express.static(join(paths.homeDir, 'generated-decks'), { dotfiles: 'deny', index: false }));

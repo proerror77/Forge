@@ -1,3 +1,4 @@
+import { workbenchEnv } from '../../mdn-foundry/deploy/workbench/install.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
@@ -651,6 +652,9 @@ async function main() {
     };
   }
 
+  const sessionEnv = workbenchEnv('PersonalLife', existingEnv, {
+    homeDir: opts.homeDir, envFile, tokensFile, previous: prevTokens.operator, operator: tokens.operator,
+  });
   await writePrivateFile(
     tokensFile,
     JSON.stringify(
@@ -704,6 +708,7 @@ async function main() {
     `PERSONAL_PUBLIC_URL=${PUBLIC_URL}`,
     `EIGOS_AUTH_MODE=development`,
     `EIGOS_DEV_TOKEN=${tokens.operator.token}`,
+    ...sessionEnv,
     '',
   ].join('\n');
   await writePrivateFile(envFile, envContent, 0o600);

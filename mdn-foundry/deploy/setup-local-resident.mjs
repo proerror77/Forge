@@ -1,3 +1,4 @@
+import { workbenchEnv } from './workbench/install.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
@@ -1332,6 +1333,9 @@ async function main() {
     reviewerOwner,
     tokens,
   };
+  const sessionEnv = workbenchEnv('MDNCompany', existingEnv, {
+    homeDir: opts.homeDir, envFile, tokensFile, previous: existingTokens.operator, operator: tokens.operator,
+  });
   await writePrivateFile(tokensFile, JSON.stringify(tokensDoc, null, 2) + '\n', 0o600);
 
   const manifestPath = join(installDir, 'installation.json');
@@ -1357,6 +1361,7 @@ async function main() {
     `PUBLIC_URL=${publicUrl}`,
     `EIGOS_AUTH_MODE=${authMode}`,
     `EIGOS_DEV_TOKEN=${tokens.operator.token}`,
+    ...sessionEnv,
     `MDN_CRM_SYNC_TOKEN=${tokens['crm-sync'].token}`,
     `MDN_AIP_PROVIDER=${aipProvider}`,
     `MDN_AIP_MODEL=${aipModel}`,
