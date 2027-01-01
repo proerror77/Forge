@@ -6,6 +6,7 @@
 
 | 用途 | 主版本 | 说明 |
 |---|---|---|
+| ManDoNothing 产品架构图 V6 | [中文 PDF](sales/product-architecture/current/MDN-Architecture-ZH.pdf) · [中文 PNG](sales/product-architecture/current/MDN-Architecture-ZH.png) · [英文 PDF](sales/product-architecture/current/MDN-Architecture-EN.pdf) · [英文 PNG](sales/product-architecture/current/MDN-Architecture-EN.png) · [双语 ZIP](sales/product-architecture/current/MDN-Architecture-v6.zip) | 正式对外版。中英文各一张，供客户介绍与商务提案使用。 |
 | ManDoNothing 中文公司简介 | [PDF](sales/company-profile/ManDoNothing-公司简介.pdf) · [PowerPoint](sales/company-profile/ManDoNothing-公司简介.pptx) · [网页版](sales/company-profile/index.html) | 2026 年 12 月版，介绍工作流程重塑、以决策为中心的业务本体、Echo 与 Delta 分工、Principal FDE 的跨领域经验及五项项目实绩。 |
 | 汇款指示 / Payment Instruction | `contracts/generated/payment-instruction-abundant-wins-limited.pdf` | 以后以此 PDF 为主版本；旧的 visual / preview 版本仅作历史参考。 |
 | 汇款指示 DOCX | `contracts/generated/payment-instruction-abundant-wins-limited.docx` | 与主 PDF 对应的可编辑版本。 |
