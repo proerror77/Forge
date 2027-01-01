@@ -1,0 +1,39 @@
+--- a/gateway.mjs
++++ b/gateway.mjs
+@@ -17,7 +17,36 @@
+  [bearer,basic,ingress,diagnostic,reviewer,foundryBridge],
+  auth=>mondayBudget.accepts(auth)||Boolean(matchWake(auth)));
++import { loadBinding, bindSessionIngress, routeSession } from './workbench-sessions.mjs';
++const sessionBinding = bindSessionIngress(['MDNCompany','PersonalLife'].map(loadBinding),same,
++ key=>[bearer,basic,ingress,diagnostic,reviewer,foundryBridge,readBinding(site).key].some(v=>same(v,key))
++    || mondayBudget.accepts('Bearer '+key) || Boolean(matchWake('Bearer '+key)));
+ const publicPaths=new Set(['/healthz','/api/deployment/version']);
+ const server=http.createServer(async(req,res)=>{
+  if(!['127.0.0.1:8787','localhost:8787'].includes(req.headers.host)||!req.url.startsWith('/')||req.url.startsWith('//')) return json(res,403,{error:'Local host required'});
++ const binding=sessionBinding(req.headers.authorization);
++ if(binding) {
++   if(req.headers.origin!==undefined || req.headers['sec-fetch-site']!==undefined)
++     return json(res,403,{error:'Workbench service requests only'});
++   try {
++     const result=await routeSession(req,binding,async (path,body)=>{
++       const response=await fetch('http://127.0.0.1:18787'+path,{
++         method:body?'POST':'GET',redirect:'error',signal:AbortSignal.timeout(14000),
++         headers:{authorization:'Bearer '+ingress,'x-mdn-agents-subject':binding.subject,
++                  accept:'application/json','content-type':'application/json'},
++         body:body?JSON.stringify(body):undefined
++       });
++       const data=await response.json().catch(()=>({error:'Invalid session response'}));
++       return {status:response.status,ok:response.ok,data};
++     });
++     return json(res,result.status,result.data);
++   } catch(error) {
++     if(error.message==='Workbench session identity or scope mismatch')
++       return json(res,403,{code:'forbidden',error:'Workbench session identity or scope mismatch'});
++     return json(res,502,{error:'Session service unavailable'});
++   }
++ }
++ if(/^\/api\/sessions(?:[/?]|$)/.test(req.url) && req.headers['x-foundry-actor']!==undefined &&
++    resolveSubject(req.headers.authorization))
++   return json(res,403,{error:'Dedicated Workbench session authentication required'});
+  if(mondayBudget.accepts(req.headers.authorization)){
+    mondayBudget.handle(req).then(({status,body})=>json(res,status,body)).catch(()=>res.destroy());

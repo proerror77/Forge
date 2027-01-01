@@ -131,6 +131,15 @@ node mdn-foundry/deploy/setup-local-resident.mjs
 2. 在「本地开发连接 / 本地访问密钥」输入框中填入 `operator` 对应的 Bearer Token（从本机 `~/.mdn-company/tokens.json` 的 `tokens.operator.token` 读取，切勿粘贴到聊天或提交到 Git）。
 3. 点击「连接」即可查看 `MDNCompany 0.3.0` 全量对象、接口（含 `Accountable` / `Blockable` / `ProvenanceTracked`）、canonical Links、4 个 Machinery 流程状态日志与审计记录。
 
+### 双域工作台会话
+
+使用本机 Agents 网关 `http://127.0.0.1:8787` 时，两个常驻安装程序会验证原有 operator，并在写入域配置前安装会话路由。未接入该网关的安装保持原流程。测试目录不能借用正式目录的登录身份。
+
+1. 在 `~/.mdn-company` 和 `~/.mdn-personal` 分别完成基础安装。各域的 `env` 单独配置 `FOUNDRY_AIFDE_URL`、`FOUNDRY_AIFDE_TOKEN`、`FOUNDRY_AIFDE_DEFAULT_AGENT_ID` 和 `FOUNDRY_AIFDE_DEFAULT_MCP_SERVER_ID`。重装会保留该域的审阅配置和公司域的演进配置。
+2. 管理员先在 Agents 对应团队确认工作台主体及权限。站点的 `~/.local/share/mdn-agents-local/secrets/workbench-<域名>.json` 只允许本人读写，权限设为 `0600`。每份绑定包含 `domain`、`subject`、`owner`、`clientId`、`agent`、`mcp` 和 `key`。域名分别为 `MDNCompany` 和 `PersonalLife`，主体分别为 `workbench-mdncompany-operator` 和 `workbench-personallife-operator`。从该域已核验的 operator 取 owner 和 clientId，使用该域的 Agent 和 MCP 标识。每域单独生成 32 字节随机密钥，保存为 64 位小写十六进制。安装器不授予团队权限，也不改写这些绑定。
+3. 运行各自的 `setup-local-resident.mjs` 和 `setup-personal-resident.mjs`。安装器在临时副本上检查网关补丁。若提示路由更新，先等待在途请求完成，再按站点流程重载 `com.mandonothing.mdn-agents-local.gateway` 和两个工作台网关。使用 Apollo 更新引擎时，在线迁移也会为旧库建立登录会话表。
+4. 两域分别重新登录并读取 `/workbench/aifde/sessions`，核对返回的创建人、MCP 和本体。用各自的空白会话交叉读取，应被拒绝。切勿据此认领没有创建人记录的会话。原会话超时或无权继续时，明确新建会话后再发送草稿。
+
 ---
 
 ## 6. 本地 PA / CRM Sync / Reviewer MCP 接入与默认拒绝硬边界

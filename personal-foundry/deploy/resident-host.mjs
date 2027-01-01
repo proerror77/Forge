@@ -140,7 +140,14 @@ async function main() {
   const express = expressModule.default;
   const { db } = openInstallation(installation);
   const capabilities = installation.assemble(db);
-  const verifyToken = createTokenVerifier(paths.tokensFile);
+  let verifyToken = createTokenVerifier(paths.tokensFile);
+  let sessions;
+  if (process.env.FOUNDRY_AIFDE_URL?.replace(/\/$/, '') === 'http://127.0.0.1:8787') {
+    const { assertResident, loadBinding, sessionHost } = await import(join(homedir(), '.local/share/mdn-agents-local/bin/workbench-sessions.mjs'));
+    assertResident('PersonalLife', paths);
+    sessions = sessionHost(loadBinding('PersonalLife'), JSON.parse(readFileSync(paths.tokensFile, 'utf8')).tokens.operator);
+    verifyToken = sessions.verify(verifyToken);
+  }
   const config = readConfig({
     DATABASE_URL: process.env.DATABASE_URL,
     HOST: process.env.HOST ?? '127.0.0.1',
@@ -154,8 +161,10 @@ async function main() {
     EIGOS_PIPELINE_INPUT_ROOTS: process.env.EIGOS_PIPELINE_INPUT_ROOTS,
   });
 
-  const host = createHostApp(config, db, capabilities, installation.model.document.id, verifyToken);
+  const host = createHostApp(config, db, capabilities, installation.model.document.id, verifyToken, undefined,
+    sessions ? { aiFde: { env: sessions.env } } : undefined);
   const app = express();
+  sessions?.install(app);
   app.use(express.json({ limit: '4mb' }));
   app.use(host.app);
 
